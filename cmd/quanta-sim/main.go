@@ -1,18 +1,20 @@
-// Command quanta-sim runs workloads against the calibrated cost model on a
-// VIRTUAL clock: simulated time jumps from event to event, so hours of
-// simulated inference finish in wall-clock seconds — exactly, not
-// approximately, because in a discrete-event system nothing happens between
-// events and the skipped waiting carries no information.
+// Command quanta-sim runs an open-loop workload through the REAL scheduler,
+// against the calibrated cost model, on a VIRTUAL clock: simulated time jumps
+// from event to event, so hours of serving finish in wall-clock seconds —
+// exactly, not approximately, because in a discrete-event system nothing
+// happens between events and the skipped waiting carries no information.
 //
-// Phase 2 scope: sequential single-stream replay, which is exactly what the
-// validated cost model covers. Concurrent arrivals and batching arrive with
-// Phase 3, alongside the batch-size calibration they require.
+// The scheduler code driven here is byte-for-byte the code quantad will run;
+// only the Backend (synthetic) and the Clock (virtual) differ. That is what
+// lets a simulated policy comparison say something about real serving.
 package main
 
 import (
 	"flag"
 	"fmt"
 	"log"
+	"math/rand/v2"
+	"os"
 	"time"
 
 	"github.com/abhiEENgituser/Quanta/internal/clock"
@@ -20,65 +22,242 @@ import (
 	"github.com/abhiEENgituser/Quanta/internal/engine/costmodel"
 	"github.com/abhiEENgituser/Quanta/internal/engine/synthetic"
 	"github.com/abhiEENgituser/Quanta/internal/metrics"
+	"github.com/abhiEENgituser/Quanta/internal/sched"
 )
+
+// The batch curve in params.json was measured at B = 1..6 (see its meta.notes).
+// Beyond that the sim would be extrapolating the line it is judged on.
+const maxCalibratedBatch = 6
+
+type simConfig struct {
+	Params       costmodel.Params
+	Policy       sched.Policy
+	Slots        int
+	Ctx          int // engine n_ctx; each slot gets Ctx / Slots
+	Rate         float64
+	Requests     int
+	PromptTokens int
+	OutMin       int // output length is uniform in [OutMin, OutMax] — the variation
+	OutMax       int // static batching's idle slots come from; equal lengths would hide them
+	Warmup       time.Duration
+	Seed         uint64
+}
+
+type simResult struct {
+	Policy     string
+	Rate       float64
+	Slots      int
+	Recorded   int
+	Tokens     int
+	SimTime    time.Duration
+	Throughput float64 // generated tokens/s over the recorded window
+	TTFT       metrics.Quantiles
+	QueueWait  metrics.Quantiles
+	Prefill    metrics.Quantiles
+	ITL        metrics.Quantiles
+	E2E        metrics.Quantiles
+}
+
+type arrival struct {
+	at        time.Time
+	maxTokens int
+	recorded  bool
+}
 
 func main() {
 	var (
 		paramsPath = flag.String("params", "internal/engine/costmodel/params.json", "fitted cost model")
-		requests   = flag.Int("requests", 500, "number of requests to simulate")
+		policy     = flag.String("policy", "continuous", "static | continuous")
+		slots      = flag.Int("slots", 4, "concurrent sequences (the shim's -q)")
+		ctx        = flag.Int("ctx", 2048, "engine n_ctx, split evenly across slots")
+		rate       = flag.Float64("rate", 0.5, "mean arrival rate, requests/second (Poisson)")
+		requests   = flag.Int("requests", 2000, "requests to simulate")
 		promptTok  = flag.Int("prompt-tokens", 128, "prompt length per request")
-		maxTok     = flag.Int("max-tokens", 128, "generated tokens per request")
+		outMin     = flag.Int("out-min", 16, "min generated tokens per request")
+		outMax     = flag.Int("out-max", 256, "max generated tokens per request")
+		warmup     = flag.Duration("warmup", 60*time.Second, "simulated time whose arrivals are sent but not recorded")
+		seed       = flag.Uint64("seed", 1, "workload seed: same seed, same run, exactly")
+		csv        = flag.Bool("csv", false, "print one CSV summary row instead of the report")
+		csvHeader  = flag.Bool("csv-header", false, "print the CSV header and exit")
 	)
 	flag.Parse()
+
+	if *csvHeader {
+		fmt.Println(csvHeaderLine)
+		return
+	}
 
 	p, err := costmodel.Load(*paramsPath)
 	if err != nil {
 		log.Fatal(err)
 	}
-
-	vclk := clock.NewVirtual(time.Unix(0, 0))
-	be := synthetic.New(vclk, p)
-	reg := metrics.NewRegistry()
-
-	prompt := make([]int32, *promptTok)
-
-	wallStart := time.Now()
-	simStart := vclk.Now()
-
-	for r := 0; r < *requests; r++ {
-		mreq := metrics.NewRequest(reg, vclk.Now())
-
-		if _, err := be.Evict(0, 0, -1); err != nil {
-			log.Fatal(err)
-		}
-		mreq.MarkAdmitted(vclk.Now()) // single-stream: admitted immediately
-
-		if err := be.Prefill(0, prompt, 0); err != nil {
-			log.Fatal(err)
-		}
-		for i := 0; i < *maxTok; i++ {
-			if _, err := be.Step([]engine.SeqID{0}); err != nil {
-				log.Fatal(err)
-			}
-			mreq.MarkToken(vclk.Now())
-		}
-		mreq.Finish(vclk.Now())
+	var pol sched.Policy
+	switch *policy {
+	case "static":
+		pol = sched.Static
+	case "continuous":
+		pol = sched.Continuous
+	default:
+		log.Fatalf("unknown -policy %q", *policy)
+	}
+	if *slots > maxCalibratedBatch {
+		fmt.Fprintf(os.Stderr, "WARNING: -slots %d > %d: batched steps beyond B=%d are EXTRAPOLATED from the batch line\n",
+			*slots, maxCalibratedBatch, maxCalibratedBatch)
 	}
 
-	simElapsed := vclk.Now().Sub(simStart)
-	wallElapsed := time.Since(wallStart)
+	wallStart := time.Now()
+	res, err := simulate(simConfig{
+		Params: p, Policy: pol, Slots: *slots, Ctx: *ctx, Rate: *rate,
+		Requests: *requests, PromptTokens: *promptTok, OutMin: *outMin, OutMax: *outMax,
+		Warmup: *warmup, Seed: *seed,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	wall := time.Since(wallStart)
+
+	if *csv {
+		fmt.Println(csvRow(res))
+		return
+	}
+	report(res, wall)
+}
+
+// simulate is the whole experiment: generate a seeded Poisson workload, then
+// drive the scheduler on a virtual clock until every request is done.
+// Single goroutine, no wall clock — two calls with the same config return
+// identical results.
+func simulate(cfg simConfig) (simResult, error) {
+	slotCtx := cfg.Ctx / cfg.Slots
+	if cfg.PromptTokens+cfg.OutMax > slotCtx {
+		return simResult{}, fmt.Errorf("prompt %d + out-max %d exceeds slot capacity %d (ctx %d / %d slots)",
+			cfg.PromptTokens, cfg.OutMax, slotCtx, cfg.Ctx, cfg.Slots)
+	}
+	if cfg.OutMin < 1 || cfg.OutMin > cfg.OutMax {
+		return simResult{}, fmt.Errorf("need 1 <= out-min <= out-max, got %d..%d", cfg.OutMin, cfg.OutMax)
+	}
+
+	vclk := clock.NewVirtual(time.Unix(0, 0))
+	start := vclk.Now()
+	be := synthetic.New(vclk, cfg.Params)
+	s, err := sched.New(be, vclk, sched.Config{Slots: cfg.Slots, Policy: cfg.Policy, SlotCtx: slotCtx})
+	if err != nil {
+		return simResult{}, err
+	}
+
+	// 1. The whole workload, fixed up front: open loop. Nothing the server does
+	//    can move an arrival — that is what makes queueing visible at all.
+	rng := rand.New(rand.NewPCG(cfg.Seed, 0))
+	arrivals := make([]arrival, cfg.Requests)
+	t := start
+	for i := range arrivals {
+		t = t.Add(time.Duration(rng.ExpFloat64() / cfg.Rate * float64(time.Second)))
+		arrivals[i] = arrival{
+			at:        t,
+			maxTokens: cfg.OutMin + rng.IntN(cfg.OutMax-cfg.OutMin+1),
+			recorded:  t.Sub(start) >= cfg.Warmup,
+		}
+	}
+
+	reg := metrics.NewRegistry()
+	prompt := make([]int32, cfg.PromptTokens)
+	var recorded, tokens int
+	var firstRecorded, lastDone time.Time
+
+	submit := func(a arrival) error {
+		r := &sched.Request{Tokens: prompt, MaxTokens: a.maxTokens}
+		if a.recorded {
+			// Stamped with the SCHEDULED arrival, not "now": if a 2s prefill tick
+			// was running when this request arrived, that 2s is queue wait it
+			// really suffered. Stamping at submit would erase it — coordinated
+			// omission, inside the simulator.
+			r.M = metrics.NewRequest(reg, a.at)
+			recorded++
+			if firstRecorded.IsZero() {
+				firstRecorded = a.at
+			}
+			r.OnToken = func(engine.Token) { tokens++ }
+			r.OnDone = func(string) { lastDone = vclk.Now() }
+		}
+		return s.Submit(r)
+	}
+
+	// 2. The event loop. Arrivals are only handed over BETWEEN ticks — exactly
+	//    as quantad's driver will do it — so a long tick delays admission here
+	//    just as it will in real serving.
+	next := 0
+	for {
+		now := vclk.Now()
+		for next < len(arrivals) && !arrivals[next].at.After(now) {
+			if err := submit(arrivals[next]); err != nil {
+				return simResult{}, err
+			}
+			next++
+		}
+
+		if s.ActiveCount() == 0 && s.QueueDepth() == 0 {
+			if next == len(arrivals) {
+				break // everything arrived and everything finished
+			}
+			vclk.Sleep(arrivals[next].at.Sub(now)) // idle: jump straight to the next arrival
+			continue
+		}
+		if _, err := s.Tick(); err != nil {
+			return simResult{}, err
+		}
+	}
 
 	snap := reg.Snapshot()
-	fmt.Printf("simulated: %d requests × (%d prompt + %d generated tokens)\n",
-		*requests, *promptTok, *maxTok)
-	fmt.Printf("simulated time:  %v\n", simElapsed.Round(time.Second))
-	fmt.Printf("wall time:       %v   (speedup ~%.0fx)\n",
-		wallElapsed.Round(time.Millisecond),
-		float64(simElapsed)/float64(wallElapsed))
-	fmt.Printf("ttft  p50=%v p99=%v\n", snap[metrics.HistTTFT].P50, snap[metrics.HistTTFT].P99)
-	fmt.Printf("itl   p50=%v p99=%v  (n=%d)\n",
-		snap[metrics.HistITL].P50, snap[metrics.HistITL].P99, snap[metrics.HistITL].Count)
-	fmt.Printf("e2e   p50=%v p99=%v\n", snap[metrics.HistE2E].P50, snap[metrics.HistE2E].P99)
-	fmt.Printf("throughput (simulated): %.1f tokens/s\n",
-		float64(*requests**maxTok)/simElapsed.Seconds())
+	res := simResult{
+		Policy:    cfg.Policy.String(),
+		Rate:      cfg.Rate,
+		Slots:     cfg.Slots,
+		Recorded:  recorded,
+		Tokens:    tokens,
+		SimTime:   vclk.Now().Sub(start),
+		TTFT:      snap[metrics.HistTTFT],
+		QueueWait: snap[metrics.HistQueueWait],
+		Prefill:   snap[metrics.HistPrefill],
+		ITL:       snap[metrics.HistITL],
+		E2E:       snap[metrics.HistE2E],
+	}
+	if window := lastDone.Sub(firstRecorded); window > 0 {
+		res.Throughput = float64(tokens) / window.Seconds()
+	}
+	return res, nil
+}
+
+func report(r simResult, wall time.Duration) {
+	fmt.Printf("policy=%s slots=%d rate=%.2f req/s  recorded=%d requests, %d tokens\n",
+		r.Policy, r.Slots, r.Rate, r.Recorded, r.Tokens)
+	fmt.Printf("simulated time: %v   wall: %v   (speedup ~%.0fx)\n",
+		r.SimTime.Round(time.Second), wall.Round(time.Millisecond), float64(r.SimTime)/float64(wall))
+	fmt.Printf("throughput: %.1f tokens/s\n", r.Throughput)
+	pr := func(name string, q metrics.Quantiles) {
+		fmt.Printf("%-11s p50=%-10v p99=%-10v max=%v\n", name, q.P50.Round(time.Millisecond),
+			q.P99.Round(time.Millisecond), q.Max.Round(time.Millisecond))
+	}
+	pr("ttft", r.TTFT)
+	pr(" queue_wait", r.QueueWait)
+	pr(" prefill", r.Prefill)
+	pr("itl", r.ITL)
+	pr("e2e", r.E2E)
+	if r.E2E.Saturated > 0 {
+		fmt.Printf("SATURATED: %d requests exceeded the 60s histogram ceiling — offered load is past capacity,\n"+
+			"the queue grows without bound, and the tail numbers above are clamped, not measured.\n", r.E2E.Saturated)
+	}
+}
+
+// saturated (last column) counts e2e samples clamped at the 60s ceiling. Any
+// nonzero value marks the row as overloaded: its tail columns read "60s"
+// because that is where the histogram stops, not where latency stopped.
+const csvHeaderLine = "policy,slots,rate,recorded,throughput_tps," +
+	"ttft_p50_ms,ttft_p99_ms,qwait_p50_ms,qwait_p99_ms,prefill_p99_ms,itl_p50_ms,itl_p99_ms,e2e_p99_ms,saturated"
+
+func csvRow(r simResult) string {
+	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+	return fmt.Sprintf("%s,%d,%.3f,%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d",
+		r.Policy, r.Slots, r.Rate, r.Recorded, r.Throughput,
+		ms(r.TTFT.P50), ms(r.TTFT.P99), ms(r.QueueWait.P50), ms(r.QueueWait.P99),
+		ms(r.Prefill.P99), ms(r.ITL.P50), ms(r.ITL.P99), ms(r.E2E.P99), r.E2E.Saturated)
 }
