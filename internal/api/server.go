@@ -1,43 +1,48 @@
 // Package api is quantad's HTTP front door: POST a prompt, receive tokens as
-// Server-Sent Events. Phase 1 serves one request at a time — the mutex below
-// IS the queue, and time spent blocked on it is recorded as queue wait.
+// Server-Sent Events. Handlers run one goroutine per request, concurrently;
+// the engine is owned by a single Driver goroutine running the scheduler. A
+// handler's whole job is: validate, tokenize, hand the request to the driver,
+// then turn the tokens it gets back into an SSE stream.
 package api
 
 import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/abhiEENgituser/Quanta/internal/engine"
 	"github.com/abhiEENgituser/Quanta/internal/metrics"
+	"github.com/abhiEENgituser/Quanta/internal/sched"
 )
 
 type Config struct {
-	// MaxTokens caps generation length per request (client may ask for less).
+	// MaxTokens is the server's per-request generation cap, and the default
+	// when the client does not say.
 	MaxTokens int
-	// MaxContext is the engine's n_ctx; prompt + generation must fit inside it.
-	MaxContext int
+	// SlotCtx is one slot's KV capacity (n_ctx / slots) — the same number the
+	// scheduler was built with. prompt + max_tokens must fit inside it.
+	SlotCtx int
 }
 
 type Server struct {
+	// be is used for Tokenize ONLY. Tokenize touches no KV and no logits, so it
+	// is safe beside the driver (both backends serialise calls internally).
+	// Every other engine call belongs to the driver.
 	be  engine.Backend
+	drv *Driver
 	reg *metrics.Registry
 	// now is injected by cmd/quantad. This package never reads the clock
-	// directly (lint-clock): with a virtual clock injected instead, the whole
-	// API layer runs unmodified under the Phase 2 simulator.
+	// directly (lint-clock).
 	now func() time.Time
 	cfg Config
 
-	// mu serialises engine access. Phase 1 has no scheduler by design: this
-	// mutex is the entire admission policy, and how long a request waits on it
-	// is exactly what the ttft_queue_wait histogram records.
-	mu sync.Mutex
+	nextID atomic.Uint64
 }
 
-func New(be engine.Backend, reg *metrics.Registry, now func() time.Time, cfg Config) *Server {
-	return &Server{be: be, reg: reg, now: now, cfg: cfg}
+func New(be engine.Backend, drv *Driver, reg *metrics.Registry, now func() time.Time, cfg Config) *Server {
+	return &Server{be: be, drv: drv, reg: reg, now: now, cfg: cfg}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -48,8 +53,17 @@ func (s *Server) Routes() http.Handler {
 }
 
 type generateRequest struct {
-	Prompt    string `json:"prompt"`
-	MaxTokens int    `json:"max_tokens"` // 0 = server default
+	Prompt string `json:"prompt"`
+	// Pointer, so "omitted" and "0" are different: omitted means "server
+	// default"; an explicit value is honoured exactly or rejected — never
+	// silently changed.
+	MaxTokens *int `json:"max_tokens"`
+}
+
+// event is what the driver goroutine sends back to the handler goroutine.
+type event struct {
+	piece []byte
+	done  string // non-empty: finish reason, and the last event
 }
 
 // sse writes one Server-Sent Event and flushes it to the wire immediately.
@@ -78,109 +92,112 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "prompt must not be empty", http.StatusBadRequest)
 		return
 	}
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 || maxTokens > s.cfg.MaxTokens {
-		maxTokens = s.cfg.MaxTokens
-	}
-
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
 
-	mreq := metrics.NewRequest(s.reg, arrival)
-
-	// ---- the queue. Everything above ran concurrently; from here on the
-	// ---- request owns the engine.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	mreq.MarkAdmitted(s.now()) // queue wait ends here; engine share begins
-
 	toks, err := s.be.Tokenize(req.Prompt, true)
 	if err != nil {
 		http.Error(w, "tokenize: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	if len(toks)+maxTokens > s.cfg.MaxContext {
-		http.Error(w,
-			fmt.Sprintf("prompt (%d tokens) + max_tokens (%d) exceeds context (%d)",
-				len(toks), maxTokens, s.cfg.MaxContext),
+
+	// max_tokens: the KV a request reserves is prompt + max_tokens, so this
+	// number is an admission decision, not a formatting detail.
+	room := s.cfg.SlotCtx - len(toks)
+	if room < 1 {
+		http.Error(w, fmt.Sprintf("prompt (%d tokens) leaves no room in slot capacity (%d)", len(toks), s.cfg.SlotCtx),
 			http.StatusBadRequest)
 		return
 	}
-
-	// Phase 1 reuses sequence 0 for every request; engine state outlives
-	// connections, so clear it first — a stale sequence makes prefill fail
-	// with decode_rc -1 (occupied positions), or worse, pollutes generation.
-	const seq engine.SeqID = 0
-	if _, err := s.be.Evict(seq, 0, -1); err != nil {
-		http.Error(w, "evict: "+err.Error(), http.StatusBadGateway)
+	var maxTokens int
+	if req.MaxTokens == nil {
+		maxTokens = min(s.cfg.MaxTokens, room) // default: as much as fits, up to the cap
+	} else {
+		maxTokens = *req.MaxTokens
+		if maxTokens < 1 || maxTokens > s.cfg.MaxTokens {
+			http.Error(w, fmt.Sprintf("max_tokens must be in [1, %d], got %d", s.cfg.MaxTokens, maxTokens),
+				http.StatusBadRequest)
+			return
+		}
+	}
+	if maxTokens > room {
+		http.Error(w, fmt.Sprintf("prompt (%d tokens) + max_tokens (%d) exceeds slot capacity (%d)",
+			len(toks), maxTokens, s.cfg.SlotCtx), http.StatusBadRequest)
 		return
 	}
-	if err := s.be.Prefill(seq, toks, 0); err != nil {
-		http.Error(w, "prefill: "+err.Error(), http.StatusBadGateway)
-		return
+
+	// The handoff. Buffered to exactly every event this request can produce
+	// (MaxTokens tokens + one done), so the driver's callbacks can never block:
+	// a slow client slows only its own goroutine, never the batch.
+	events := make(chan event, maxTokens+1)
+	ctx := r.Context()
+	sr := &sched.Request{
+		ID:        fmt.Sprintf("r%d", s.nextID.Add(1)),
+		Tokens:    toks,
+		MaxTokens: maxTokens,
+		M:         metrics.NewRequest(s.reg, arrival),
+		OnToken:   func(t engine.Token) { events <- event{piece: t.Piece} },
+		OnDone:    func(reason string) { events <- event{done: reason} },
+		// ctx.Err is safe from any goroutine: the driver polls it each tick,
+		// so a disconnected client frees its slot within one step.
+		Cancelled: func() bool { return ctx.Err() != nil },
+	}
+	if err := s.drv.Submit(ctx, sr); err != nil {
+		return // client gone before the handoff
 	}
 
-	// Headers commit the response as a stream; HTTP errors are impossible past
-	// this point, so failures below travel as an "error" event instead.
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
+	// Headers wait for the first event: an engine failure before any token can
+	// still be an honest HTTP error. Once committed, failures travel as an
+	// "error" event instead.
+	started := false
+	start := func() {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		started = true
+	}
 
 	var asm utf8Assembler
-	ctx := r.Context()
-	finish := "length"
 	produced := 0
-
-	for produced < maxTokens {
-		// A disconnected client must stop engine work, not leave it generating
-		// into the void. This is the cancellation path context exists for.
+	for {
 		select {
 		case <-ctx.Done():
-			finish = "cancelled"
-		default:
-		}
-		if finish == "cancelled" {
-			break
-		}
-
-		res, err := s.be.Step([]engine.SeqID{seq})
-		if err != nil {
-			sse(w, flusher, "error", map[string]string{"error": err.Error()})
-			finish = "error"
-			break
-		}
-		tok := res.Tokens[0]
-		mreq.MarkToken(s.now())
-		produced++
-
-		if text := asm.Push(tok.Piece); text != "" {
-			sse(w, flusher, "", map[string]string{"text": text})
-		}
-		if tok.Finished {
-			finish = "stop"
-			break
+			return // the driver notices via Cancelled and frees the slot
+		case ev := <-events:
+			if ev.done == "" {
+				if !started {
+					start()
+				}
+				produced++
+				if text := asm.Push(ev.piece); text != "" {
+					sse(w, flusher, "", map[string]string{"text": text})
+				}
+				continue
+			}
+			if !started {
+				if ev.done == "error" {
+					http.Error(w, "engine error before first token", http.StatusBadGateway)
+					return
+				}
+				start()
+			}
+			if tail := asm.Flush(); tail != "" {
+				sse(w, flusher, "", map[string]string{"text": tail})
+			}
+			if ev.done == "error" {
+				sse(w, flusher, "error", map[string]string{"error": "engine error during generation"})
+			}
+			sse(w, flusher, "done", map[string]any{
+				"tokens":        produced,
+				"prompt_tokens": len(toks),
+				"finish_reason": ev.done,
+			})
+			return
 		}
 	}
-
-	if tail := asm.Flush(); tail != "" {
-		sse(w, flusher, "", map[string]string{"text": tail})
-	}
-
-	// Free the KV cache regardless of how the stream ended — under a clamped
-	// budget, a leaked sequence is leaked memory.
-	if _, err := s.be.Evict(seq, 0, -1); err != nil && finish != "error" {
-		sse(w, flusher, "error", map[string]string{"error": "evict: " + err.Error()})
-	}
-
-	mreq.Finish(s.now())
-	sse(w, flusher, "done", map[string]any{
-		"tokens":        produced,
-		"prompt_tokens": len(toks),
-		"finish_reason": finish,
-	})
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {

@@ -2,19 +2,26 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/abhiEENgituser/Quanta/internal/clock"
 	"github.com/abhiEENgituser/Quanta/internal/engine"
+	"github.com/abhiEENgituser/Quanta/internal/engine/costmodel"
+	"github.com/abhiEENgituser/Quanta/internal/engine/synthetic"
 	"github.com/abhiEENgituser/Quanta/internal/metrics"
+	"github.com/abhiEENgituser/Quanta/internal/sched"
 )
 
 // fakeBackend scripts exact token bytes — the Backend seam means the whole API
-// layer is testable with no shim, no socket and no model. This is the same
-// mechanism Phase 2 uses to swap in the cost-model backend.
+// layer is testable with no shim, no socket and no model. Single slot only:
+// every token it returns belongs to seq 0.
 type fakeBackend struct {
 	pieces  [][]byte // Step returns these in order; last one has Finished=true
 	step    int
@@ -44,39 +51,66 @@ func (f *fakeBackend) Evict(engine.SeqID, int32, int32) (bool, error) {
 func (f *fakeBackend) PosRange(engine.SeqID) (int32, int32, error) { return 0, 4, nil }
 func (f *fakeBackend) Close() error                                { return nil }
 
-// fixed clock: metrics never read time themselves, so tests control every
-// instant — 10ms per tick, fully deterministic.
-func fakeClock() func() time.Time {
-	t := time.Unix(1000, 0)
-	return func() time.Time {
-		t = t.Add(10 * time.Millisecond)
-		return t
+// newServer wires what quantad wires — scheduler, driver goroutine, server —
+// so these tests exercise the real concurrency, under -race.
+func newServer(t *testing.T, be engine.Backend, slots int, cfg Config) (*Server, *metrics.Registry) {
+	t.Helper()
+	s, err := sched.New(be, clock.Real{}, sched.Config{Slots: slots, Policy: sched.Continuous, SlotCtx: cfg.SlotCtx})
+	if err != nil {
+		t.Fatal(err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	drv := NewDriver(s, nil)
+	go drv.Run(ctx)
+	reg := metrics.NewRegistry()
+	return New(be, drv, reg, clock.Real{}.Now, cfg), reg
 }
 
-func doGenerate(t *testing.T, be engine.Backend, reg *metrics.Registry, body string) []string {
+type result struct {
+	code   int
+	text   string
+	finish string
+	tokens int
+}
+
+// Errorf, not Fatalf: this also runs on non-test goroutines (concurrent test).
+func generate(t *testing.T, srv *Server, body string) result {
 	t.Helper()
-	srv := New(be, reg, fakeClock(), Config{MaxTokens: 64, MaxContext: 2048})
-
-	req := httptest.NewRequest("POST", "/v1/generate", strings.NewReader(body))
 	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
+	srv.Routes().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/generate", strings.NewReader(body)))
+	res := result{code: rec.Code}
 	if rec.Code != 200 {
-		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+		return res
 	}
 	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
-		t.Fatalf("content-type = %q, want text/event-stream", ct)
+		t.Errorf("content-type = %q, want text/event-stream", ct)
+		return res
 	}
-
-	var lines []string
+	var text strings.Builder
 	sc := bufio.NewScanner(rec.Body)
 	for sc.Scan() {
-		if l := sc.Text(); l != "" {
-			lines = append(lines, l)
+		l, ok := strings.CutPrefix(sc.Text(), "data: ")
+		if !ok {
+			continue
+		}
+		if strings.Contains(l, `�`) {
+			t.Errorf("replacement char leaked — a fragment was emitted: %s", l)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Errorf("not json: %s", l)
+			continue
+		}
+		if s, ok := m["text"].(string); ok {
+			text.WriteString(s)
+		}
+		if fr, ok := m["finish_reason"].(string); ok {
+			res.finish, res.tokens = fr, int(m["tokens"].(float64))
 		}
 	}
-	return lines
+	res.text = text.String()
+	return res
 }
 
 // The golden UTF-8 case: "東" is 3 bytes (0xE6 0x9D 0xB1) split across two
@@ -85,53 +119,25 @@ func doGenerate(t *testing.T, be engine.Backend, reg *metrics.Registry, body str
 func TestSplitRuneAssembledAcrossTokens(t *testing.T) {
 	be := &fakeBackend{pieces: [][]byte{
 		[]byte("Tokyo: "),
-		{0xE6, 0x9D},       // first 2 bytes of 東 — must NOT be emitted alone
+		{0xE6, 0x9D},          // first 2 bytes of 東 — must NOT be emitted alone
 		{0xB1, ' ', 'o', 'k'}, // completes 東, then " ok"
 	}}
-	reg := metrics.NewRegistry()
+	srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SlotCtx: 2048})
 
-	lines := doGenerate(t, be, reg, `{"prompt":"hi"}`)
-
-	var text strings.Builder
-	var finish string
-	var tokens float64
-	for i, l := range lines {
-		if !strings.HasPrefix(l, "data: ") {
-			continue
-		}
-		var m map[string]any
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(l, "data: ")), &m); err != nil {
-			t.Fatalf("line %d not json: %s", i, l)
-		}
-		if s, ok := m["text"].(string); ok {
-			text.WriteString(s)
-		}
-		if fr, ok := m["finish_reason"].(string); ok {
-			finish = fr
-			tokens = m["tokens"].(float64)
-		}
+	res := generate(t, srv, `{"prompt":"hi"}`)
+	if res.text != "Tokyo: 東 ok" {
+		t.Fatalf("assembled text = %q, want %q", res.text, "Tokyo: 東 ok")
 	}
-
-	if got := text.String(); got != "Tokyo: 東 ok" {
-		t.Fatalf("assembled text = %q, want %q", got, "Tokyo: 東 ok")
-	}
-	if finish != "stop" || tokens != 3 {
-		t.Fatalf("finish=%q tokens=%v, want stop/3", finish, tokens)
-	}
-
-	// No fragment may have crossed the wire as its own event.
-	for _, l := range lines {
-		if strings.Contains(l, `�`) {
-			t.Fatalf("replacement char leaked — fragment was emitted: %s", l)
-		}
+	if res.finish != "stop" || res.tokens != 3 {
+		t.Fatalf("finish=%q tokens=%d, want stop/3", res.finish, res.tokens)
 	}
 }
 
 func TestMetricsRecordedPerRequest(t *testing.T) {
 	be := &fakeBackend{pieces: [][]byte{[]byte("a"), []byte("b"), []byte("c")}}
-	reg := metrics.NewRegistry()
+	srv, reg := newServer(t, be, 1, Config{MaxTokens: 64, SlotCtx: 2048})
 
-	doGenerate(t, be, reg, `{"prompt":"hi"}`)
+	generate(t, srv, `{"prompt":"hi"}`)
 	snap := reg.Snapshot()
 
 	if n := snap[metrics.HistTTFT].Count; n != 1 {
@@ -143,25 +149,142 @@ func TestMetricsRecordedPerRequest(t *testing.T) {
 	if n := snap[metrics.HistQueueWait].Count; n != 1 {
 		t.Errorf("queue_wait count = %d, want 1", n)
 	}
-	// Sequence hygiene: evict before prefill (stale state) and after (free
-	// memory) — a leak here is leaked KV under a clamped budget.
+	// Sequence hygiene, now the scheduler's job: evict before prefill (stale
+	// state) and after (free memory) — a leak here is leaked KV.
 	if be.evicts != 2 || be.prefill != 1 {
 		t.Errorf("evicts=%d prefill=%d, want 2/1", be.evicts, be.prefill)
 	}
 }
 
-func TestPromptTooLongRejected(t *testing.T) {
-	be := &fakeBackend{pieces: [][]byte{[]byte("x")}}
-	srv := New(be, metrics.NewRegistry(), fakeClock(), Config{MaxTokens: 64, MaxContext: 60})
+// Omitted max_tokens means "as much as fits": 10-slot, 5-token prompt -> 5,
+// not the 64 cap. The scripted backend has 8 tokens; only 5 may be produced.
+func TestOmittedMaxTokensFitsTheSlot(t *testing.T) {
+	be := &fakeBackend{pieces: [][]byte{
+		[]byte("1"), []byte("2"), []byte("3"), []byte("4"),
+		[]byte("5"), []byte("6"), []byte("7"), []byte("8"),
+	}}
+	srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SlotCtx: 10})
 
-	req := httptest.NewRequest("POST", "/v1/generate", strings.NewReader(`{"prompt":"hi"}`))
-	rec := httptest.NewRecorder()
-	srv.Routes().ServeHTTP(rec, req)
-
-	if rec.Code != 400 {
-		t.Fatalf("status = %d, want 400 (5 prompt + 64 max > 60 ctx)", rec.Code)
+	res := generate(t, srv, `{"prompt":"hi"}`)
+	if res.code != 200 || res.finish != "length" || res.tokens != 5 {
+		t.Fatalf("got %+v, want 200 length/5", res)
 	}
-	if be.prefill != 0 {
-		t.Fatalf("prefill ran despite rejection — admission must precede memory commitment")
+}
+
+// An explicit max_tokens is honoured exactly or rejected — never silently
+// changed — and a rejection costs no engine work.
+func TestExplicitMaxTokensRejected(t *testing.T) {
+	cases := map[string]string{
+		"above server cap":    `{"prompt":"hi","max_tokens":65}`,
+		"zero":                `{"prompt":"hi","max_tokens":0}`,
+		"exceeds the slot":    `{"prompt":"hi","max_tokens":56}`, // 5 + 56 > 60
+		"exactly fits: valid": `{"prompt":"hi","max_tokens":55}`,
+	}
+	for name, body := range cases {
+		be := &fakeBackend{pieces: [][]byte{[]byte("x")}}
+		srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SlotCtx: 60})
+		res := generate(t, srv, body)
+
+		want := 400
+		if strings.HasSuffix(name, "valid") {
+			want = 200
+		}
+		if res.code != want {
+			t.Errorf("%s: status %d, want %d", name, res.code, want)
+		}
+		if want == 400 && be.prefill != 0 {
+			t.Errorf("%s: prefill ran despite rejection — admission must precede memory commitment", name)
+		}
+	}
+}
+
+// Small round numbers for the synthetic backend on the REAL clock: tests stay
+// fast while still running on real time.
+func fastParams() costmodel.Params {
+	var p costmodel.Params
+	p.Prefill = costmodel.Line{InterceptUS: 5_000, N: 6, R2: 1}
+	p.Step = costmodel.Line{InterceptUS: 2_000, N: 100, R2: 1}
+	p.StepBatch = costmodel.Line{InterceptUS: 2_000, SlopeUS: 1_000, N: 18, R2: 1}
+	p.BatchRefCtx = 4
+	return p
+}
+
+// batchSpy records the widest Step it sees: the evidence that concurrent HTTP
+// requests really shared ONE batched decode, not just took turns.
+type batchSpy struct {
+	engine.Backend
+	widest atomic.Int32
+}
+
+func (b *batchSpy) Step(active []engine.SeqID) (engine.StepResult, error) {
+	if n := int32(len(active)); n > b.widest.Load() {
+		b.widest.Store(n)
+	}
+	return b.Backend.Step(active)
+}
+
+// The point of this whole step: two clients at once, two slots, one batch.
+// Under Phase 1's mutex the second request would have waited for the first.
+func TestConcurrentRequestsShareABatch(t *testing.T) {
+	be := &batchSpy{Backend: synthetic.New(clock.Real{}, fastParams())}
+	srv, _ := newServer(t, be, 2, Config{MaxTokens: 64, SlotCtx: 128})
+
+	var wg sync.WaitGroup
+	results := make([]result, 2)
+	for i := range results {
+		wg.Go(func() { results[i] = generate(t, srv, `{"prompt":"a b c d","max_tokens":30}`) })
+	}
+	wg.Wait()
+
+	for i, res := range results {
+		if res.code != 200 || res.finish != "length" || res.tokens != 30 {
+			t.Errorf("request %d: %+v, want 200 length/30", i, res)
+		}
+	}
+	if w := be.widest.Load(); w != 2 {
+		t.Errorf("widest step = %d sequences, want 2 (requests never batched)", w)
+	}
+}
+
+// firstWrite signals when the handler first writes to the stream.
+type firstWrite struct {
+	*httptest.ResponseRecorder
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (f *firstWrite) Write(b []byte) (int, error) {
+	n, err := f.ResponseRecorder.Write(b)
+	f.once.Do(func() { close(f.ch) })
+	return n, err
+}
+
+// A client that disconnects must free its slot, not keep generating into the
+// void. One slot: a would hold it for ~10s (5000 steps); b gets it only if
+// a's cancellation is noticed by the driver.
+func TestDisconnectFreesSlot(t *testing.T) {
+	be := synthetic.New(clock.Real{}, fastParams())
+	srv, _ := newServer(t, be, 1, Config{MaxTokens: 5000, SlotCtx: 8192})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &firstWrite{ResponseRecorder: httptest.NewRecorder(), ch: make(chan struct{})}
+	req := httptest.NewRequest("POST", "/v1/generate", strings.NewReader(`{"prompt":"a","max_tokens":5000}`)).WithContext(ctx)
+	aDone := make(chan struct{})
+	go func() {
+		srv.Routes().ServeHTTP(w, req)
+		close(aDone)
+	}()
+
+	<-w.ch // a is streaming: it holds the only slot
+	cancel()
+	<-aDone
+
+	start := time.Now()
+	res := generate(t, srv, `{"prompt":"b","max_tokens":3}`)
+	if res.code != 200 || res.finish != "length" || res.tokens != 3 {
+		t.Fatalf("b: %+v, want 200 length/3", res)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("b took %v — a's slot was not freed on disconnect", el)
 	}
 }
