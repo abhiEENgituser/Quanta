@@ -7,7 +7,7 @@ returns to accept(). Opening a second socket while the first is still open just
 parks it in the listen backlog, where nothing reads it.
 
 Run the shim first:
-    ./shim/build/quanta_shim models/qwen2.5-0.5b-q4km.gguf
+    ./shim/build/quanta_shim -m models/qwen2.5-0.5b-q4km.gguf
 """
 
 import base64

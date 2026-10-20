@@ -77,7 +77,17 @@ type Config struct {
 	// so Slots is not free parallelism, it is a partition of the KV budget.
 	Slots  int
 	Policy Policy
+
+	// SlotCtx is the KV capacity of ONE slot, in tokens: n_ctx / Slots, which is
+	// what llama.cpp gives each sequence. A request needs prompt + MaxTokens
+	// positions; one that cannot fit is rejected at Submit, because discovering
+	// it mid-generation fails the batched step and takes every active request
+	// down with it.
+	SlotCtx int
 }
+
+// ErrTooLong rejects a request whose prompt + MaxTokens exceeds one slot.
+var ErrTooLong = errors.New("sched: prompt + max_tokens exceeds slot capacity")
 
 type active struct {
 	req      *Request
@@ -103,6 +113,9 @@ func New(be engine.Backend, clk clock.Clock, cfg Config) (*Scheduler, error) {
 	if cfg.Slots < 1 {
 		return nil, errors.New("sched: Slots must be >= 1")
 	}
+	if cfg.SlotCtx < 1 { // no "0 = unchecked": a missing capacity is a wiring bug
+		return nil, errors.New("sched: SlotCtx must be >= 1")
+	}
 	s := &Scheduler{
 		be:       be,
 		clk:      clk,
@@ -123,6 +136,12 @@ func (s *Scheduler) Submit(r *Request) error {
 	}
 	if r.MaxTokens < 1 {
 		return errors.New("sched: MaxTokens must be >= 1")
+	}
+	// Prompt fills positions 0..p-1; each generated token takes one more, so the
+	// last lands at p+MaxTokens-1. Fits iff p+MaxTokens <= SlotCtx.
+	if need := len(r.Tokens) + r.MaxTokens; need > s.cfg.SlotCtx {
+		return fmt.Errorf("%w: %d prompt + %d max_tokens = %d > %d",
+			ErrTooLong, len(r.Tokens), r.MaxTokens, need, s.cfg.SlotCtx)
 	}
 	s.queue = append(s.queue, r)
 	return nil

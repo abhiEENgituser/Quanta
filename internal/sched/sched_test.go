@@ -1,6 +1,7 @@
 package sched
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -30,6 +31,9 @@ type env struct {
 
 func newEnv(t *testing.T, cfg Config) *env {
 	t.Helper()
+	if cfg.SlotCtx == 0 {
+		cfg.SlotCtx = 1024 // roomy default; capacity tests set their own
+	}
 	clk := clock.NewVirtual(time.Unix(0, 0))
 	be := synthetic.New(clk, testParams())
 	s, err := New(be, clk, cfg)
@@ -184,6 +188,33 @@ func TestCancellationFreesSlot(t *testing.T) {
 	}
 	if !strings.Contains(e.log[1], "b done(length)") {
 		t.Fatalf("b never completed after slot freed: %v", e.log)
+	}
+}
+
+// An oversized request is rejected at the door and never touches a slot, so
+// the requests around it run exactly as if it had never been sent (same
+// timestamps as TestContinuousBatchesAndDrains). Exactly-full is allowed.
+func TestTooLongRejectedAtSubmit(t *testing.T) {
+	e := newEnv(t, Config{Slots: 2, Policy: Continuous, SlotCtx: 8})
+
+	e.submit("a", 4, 2)
+	big := &Request{ID: "big", Tokens: make([]int32, 6), MaxTokens: 3} // 9 > 8
+	if err := e.s.Submit(big); !errors.Is(err, ErrTooLong) {
+		t.Fatalf("Submit(big) = %v, want ErrTooLong", err)
+	}
+	e.submit("b", 4, 4) // 8 == 8: exactly full fits
+	e.run(t, 10)
+
+	e.assertLog(t,
+		"240ms a done(length)",
+		"260ms b done(length)",
+	)
+}
+
+func TestSlotCtxRequired(t *testing.T) {
+	be := synthetic.New(clock.NewVirtual(time.Unix(0, 0)), testParams())
+	if _, err := New(be, clock.NewVirtual(time.Unix(0, 0)), Config{Slots: 2}); err == nil {
+		t.Fatal("New with SlotCtx 0 succeeded; want error")
 	}
 }
 

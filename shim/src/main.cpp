@@ -91,6 +91,14 @@ struct engine {
 
 static json err_json(const string& msg) { return {{"ok", false}, {"error", msg}}; }
 
+// llama_decode failure: pass the raw code through. 1 = no KV slot (recoverable by freeing
+// memory), negative = fatal. Go needs the difference; the message alone can't tell it.
+static json decode_err(const string& msg, int32_t rc) {
+    json err = err_json(msg);
+    err["decode_rc"] = rc;
+    return err;
+}
+
 // Converts an integer token ID back into human-readable raw text bytes
 static bool get_token_piece(const engine& eng, llama_token tok, string& out) {
     char buf[256];
@@ -106,8 +114,9 @@ static bool get_token_piece(const engine& eng, llama_token tok, string& out) {
 
 // "tokenize": converts plain text string -> vector of token IDs without touching KV memory
 static json handle_tokenize(const engine& eng, const json& req) {
-    if (!req.value("text", "").size()) return err_json("text missing or empty");
-    string text = req["text"].get<string>();
+    // Empty text is valid (returns [] or just BOS); only a missing or non-string field is an error
+    if (!req.contains("text")) return err_json("text missing");
+    string text = req["text"].get<string>(); // throws on non-string -> caught in dispatch -> ok:false
     bool add_special = req.value("add_special", true);
 
     vector<llama_token> toks(text.size() + 16);
@@ -129,7 +138,9 @@ static json handle_prefill(engine& eng, const json& req) {
     if (toks.empty()) return err_json("tokens empty");
 
     llama_pos start_pos = req.value("start_pos", 0);
-    if (start_pos + (llama_pos)toks.size() > eng.n_ctx) return err_json("exceeds n_ctx");
+    if (start_pos < 0) return err_json("start_pos must be >= 0"); // llama.cpp won't check it for us
+    // Per-SEQUENCE capacity: llama.cpp splits n_ctx across the -q slots, so the limit is n_ctx_seq
+    if (start_pos + (llama_pos)toks.size() > (llama_pos)llama_n_ctx_seq(eng.ctx)) return err_json("exceeds per-seq ctx");
 
     // Build the prefill batch
     eng.batch.n_tokens = toks.size();
@@ -143,7 +154,8 @@ static json handle_prefill(engine& eng, const json& req) {
     eng.batch.logits[toks.size() - 1] = true; // ONLY compute logits for the final prompt token
 
     // Run forward pass to fill KV cache
-    if (llama_decode(eng.ctx, eng.batch) != 0) return err_json("llama_decode failed");
+    int32_t rc = llama_decode(eng.ctx, eng.batch);
+    if (rc != 0) return decode_err("llama_decode failed during prefill", rc);
 
     // IMPORTANT: Sample IMMEDIATELY. Next decode call for ANY sequence wipes out these logits!
     seq_state& st = eng.seqs[seq];
@@ -159,10 +171,12 @@ static json handle_step(engine& eng, const json& req) {
     vector<llama_seq_id> active = req.value("active", vector<llama_seq_id>{});
     if (active.empty()) return err_json("active list is empty");
 
-    // Validate that all requested sequences have a prompt prefilled and a token ready
+    // Validate everything before mutating anything: prompt prefilled, token ready, room left
     for (llama_seq_id seq : active) {
         if (!eng.seqs.count(seq) || !eng.seqs[seq].has_pending)
             return err_json("seq not prefilled or missing pending token: " + to_string(seq));
+        if (eng.seqs[seq].next_pos >= (llama_pos)llama_n_ctx_seq(eng.ctx))
+            return err_json("seq would exceed per-seq ctx: " + to_string(seq));
     }
 
     json out_tokens = json::array();
@@ -200,7 +214,8 @@ static json handle_step(engine& eng, const json& req) {
 
     // STEP B: Run forward pass for all active tokens together, then sample next tokens
     if (eng.batch.n_tokens > 0) {
-        if (llama_decode(eng.ctx, eng.batch) != 0) return err_json("decode failed");
+        int32_t rc = llama_decode(eng.ctx, eng.batch);
+        if (rc != 0) return decode_err("llama_decode failed during step", rc);
 
         // Sample each sequence's NEXT token from its specific slot while logits are fresh
         for (auto& [seq, slot] : owners) {
@@ -224,6 +239,16 @@ static json handle_evict(engine& eng, const json& req) {
     return {{"ok", true}, {"removed", removed}};
 }
 
+// "pos_range": what the KV cache ACTUALLY holds for a sequence (-1/-1 = empty).
+// Go keeps its own accounting; this is how it checks that accounting against reality.
+static json handle_pos_range(engine& eng, const json& req) {
+    llama_seq_id seq = req.value("seq", -1);
+    if (seq < 0 || seq >= eng.n_seqs) return err_json("invalid seq");
+
+    llama_memory_t mem = llama_get_memory(eng.ctx);
+    return {{"ok", true}, {"min", llama_memory_seq_pos_min(mem, seq)}, {"max", llama_memory_seq_pos_max(mem, seq)}};
+}
+
 // Route JSON request to proper handler function based on the "op" field
 static json dispatch(engine& eng, const string& body) {
     try {
@@ -233,6 +258,7 @@ static json dispatch(engine& eng, const string& body) {
         if (op == "prefill")   return handle_prefill(eng, req);
         if (op == "step")      return handle_step(eng, req);
         if (op == "evict")     return handle_evict(eng, req);
+        if (op == "pos_range") return handle_pos_range(eng, req);
         if (op == "echo")      { req["ok"] = true; return req; }
         return err_json("unknown op: " + op);
     } catch (const exception& e) {
@@ -245,7 +271,7 @@ static json dispatch(engine& eng, const string& body) {
 // ---------------------------------------------------------------------------
 int main(int argc, char** argv) {
     string model_path, sock_path = "/tmp/quanta.sock";
-    int n_ctx = 2048, n_seqs = 1;
+    int n_ctx = 2048, n_seqs = 1, n_threads = 0; // 0 threads = llama.cpp default (4)
 
     for (int i = 1; i < argc; ++i) {
         string a = argv[i];
@@ -253,8 +279,13 @@ int main(int argc, char** argv) {
         else if (a == "-s" && i + 1 < argc) sock_path = argv[++i];
         else if (a == "-c" && i + 1 < argc) n_ctx = stoi(argv[++i]);
         else if (a == "-q" && i + 1 < argc) n_seqs = stoi(argv[++i]);
+        else if (a == "-t" && i + 1 < argc) n_threads = stoi(argv[++i]);
+        else { fprintf(stderr, "unknown or incomplete flag: %s\n", a.c_str()); return 1; } // never ignore a flag silently
     }
-    if (model_path.empty()) return 1;
+    if (model_path.empty() || n_ctx <= 0 || n_seqs < 1 || n_threads < 0) {
+        fprintf(stderr, "usage: quanta_shim -m model.gguf [-s sock] [-c n_ctx] [-q n_seqs] [-t threads]\n");
+        return 1;
+    }
 
     // Ignore SIGPIPE so the server doesn't crash if the client abruptly disconnects
     signal(SIGPIPE, SIG_IGN);
@@ -272,7 +303,12 @@ int main(int argc, char** argv) {
     cparams.n_ctx = n_ctx;
     cparams.n_batch = n_ctx;
     cparams.n_seq_max = n_seqs; // Partition KV cache across up to n_seqs streams
+    if (n_threads > 0) {
+        cparams.n_threads       = n_threads; // decode pool (one token per sequence)
+        cparams.n_threads_batch = n_threads; // prefill pool (many tokens at once)
+    }
     eng.ctx = llama_init_from_model(eng.model, cparams);
+    if (!eng.ctx) return 1;
 
     eng.smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(eng.smpl, llama_sampler_init_greedy());
@@ -284,9 +320,14 @@ int main(int argc, char** argv) {
     strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
     unlink(sock_path.c_str()); // Remove leftover socket file if program crashed earlier
 
+    // Any failure here must exit loudly: an unbound socket makes accept() fail forever (100% CPU spin)
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
-    bind(srv, (struct sockaddr*)&addr, sizeof(addr));
-    listen(srv, 1); // Single-client queue (dedicated daemon connection)
+    if (srv < 0)                                             { perror("socket"); return 1; }
+    if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("bind");   return 1; }
+    if (listen(srv, 1) < 0)                                  { perror("listen"); return 1; } // Single-client queue
+
+    fprintf(stderr, "quanta_shim: listening on %s (threads=%d, seqs=%d, n_ctx=%d, n_ctx_seq=%u)\n",
+            sock_path.c_str(), cparams.n_threads, n_seqs, n_ctx, llama_n_ctx_seq(eng.ctx));
 
     // Accept loop: process one client request at a time synchronously
     while (true) {
