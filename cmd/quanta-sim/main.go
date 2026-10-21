@@ -13,7 +13,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"math/rand/v2"
 	"os"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/abhiEENgituser/Quanta/internal/engine/synthetic"
 	"github.com/abhiEENgituser/Quanta/internal/metrics"
 	"github.com/abhiEENgituser/Quanta/internal/sched"
+	"github.com/abhiEENgituser/Quanta/internal/workload"
 )
 
 // The batch curve in params.json was measured at B = 1..6 (see its meta.notes).
@@ -147,16 +147,12 @@ func simulate(cfg simConfig) (simResult, error) {
 
 	// 1. The whole workload, fixed up front: open loop. Nothing the server does
 	//    can move an arrival — that is what makes queueing visible at all.
-	rng := rand.New(rand.NewPCG(cfg.Seed, 0))
+	//    The generator is shared with quanta-bench: same seed, same requests.
+	gen := workload.New(cfg.Seed, cfg.Rate, cfg.OutMin, cfg.OutMax)
 	arrivals := make([]arrival, cfg.Requests)
-	t := start
 	for i := range arrivals {
-		t = t.Add(time.Duration(rng.ExpFloat64() / cfg.Rate * float64(time.Second)))
-		arrivals[i] = arrival{
-			at:        t,
-			maxTokens: cfg.OutMin + rng.IntN(cfg.OutMax-cfg.OutMin+1),
-			recorded:  t.Sub(start) >= cfg.Warmup,
-		}
+		off, maxTokens := gen.Next()
+		arrivals[i] = arrival{at: start.Add(off), maxTokens: maxTokens, recorded: off >= cfg.Warmup}
 	}
 
 	reg := metrics.NewRegistry()

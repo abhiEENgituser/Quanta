@@ -86,6 +86,7 @@ struct engine {
     llama_batch                       batch  = {};
     int                               n_ctx  = 2048; // Total context length across all sequences
     int                               n_seqs = 1;    // Max concurrent conversation streams
+    bool                              ignore_eos = false; // Benchmarking: never finish, output length = max_tokens
     unordered_map<llama_seq_id, seq_state> seqs; // Per-stream state tracker
 };
 
@@ -192,7 +193,9 @@ static json handle_step(engine& eng, const json& req) {
 
         string bytes;
         get_token_piece(eng, tok, bytes);
-        bool finished = llama_vocab_is_eog(eng.vocab, tok); // End-of-generation reached?
+        // End-of-generation reached? With -E the EOG token is fed back like any other: decode cost
+        // doesn't depend on what the token says, and a fixed output length is what a benchmark needs
+        bool finished = !eng.ignore_eos && llama_vocab_is_eog(eng.vocab, tok);
 
         out_tokens.push_back({
             {"seq", seq}, {"id", tok},
@@ -272,6 +275,7 @@ static json dispatch(engine& eng, const string& body) {
 int main(int argc, char** argv) {
     string model_path, sock_path = "/tmp/quanta.sock";
     int n_ctx = 2048, n_seqs = 1, n_threads = 0; // 0 threads = llama.cpp default (4)
+    bool ignore_eos = false;
 
     for (int i = 1; i < argc; ++i) {
         string a = argv[i];
@@ -280,10 +284,11 @@ int main(int argc, char** argv) {
         else if (a == "-c" && i + 1 < argc) n_ctx = stoi(argv[++i]);
         else if (a == "-q" && i + 1 < argc) n_seqs = stoi(argv[++i]);
         else if (a == "-t" && i + 1 < argc) n_threads = stoi(argv[++i]);
+        else if (a == "-E") ignore_eos = true;
         else { fprintf(stderr, "unknown or incomplete flag: %s\n", a.c_str()); return 1; } // never ignore a flag silently
     }
     if (model_path.empty() || n_ctx <= 0 || n_seqs < 1 || n_threads < 0) {
-        fprintf(stderr, "usage: quanta_shim -m model.gguf [-s sock] [-c n_ctx] [-q n_seqs] [-t threads]\n");
+        fprintf(stderr, "usage: quanta_shim -m model.gguf [-s sock] [-c n_ctx] [-q n_seqs] [-t threads] [-E ignore eos]\n");
         return 1;
     }
 
@@ -295,6 +300,7 @@ int main(int argc, char** argv) {
     engine eng;
     eng.n_ctx = n_ctx;
     eng.n_seqs = n_seqs;
+    eng.ignore_eos = ignore_eos;
     eng.model = llama_model_load_from_file(model_path.c_str(), llama_model_default_params());
     if (!eng.model) return 1;
 
@@ -326,8 +332,8 @@ int main(int argc, char** argv) {
     if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("bind");   return 1; }
     if (listen(srv, 1) < 0)                                  { perror("listen"); return 1; } // Single-client queue
 
-    fprintf(stderr, "quanta_shim: listening on %s (threads=%d, seqs=%d, n_ctx=%d, n_ctx_seq=%u)\n",
-            sock_path.c_str(), cparams.n_threads, n_seqs, n_ctx, llama_n_ctx_seq(eng.ctx));
+    fprintf(stderr, "quanta_shim: listening on %s (threads=%d, seqs=%d, n_ctx=%d, n_ctx_seq=%u, ignore_eos=%d)\n",
+            sock_path.c_str(), cparams.n_threads, n_seqs, n_ctx, llama_n_ctx_seq(eng.ctx), ignore_eos);
 
     // Accept loop: process one client request at a time synchronously
     while (true) {

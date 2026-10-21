@@ -51,7 +51,7 @@ func main() {
 	default:
 		log.Fatalf("quantad: unknown -policy %q", *policyName)
 	}
-	if *slots < 1 || *maxContext/ *slots < 1 {
+	if *slots < 1 || *maxContext / *slots < 1 {
 		log.Fatalf("quantad: need -slots >= 1 and -max-context >= -slots")
 	}
 	slotCtx := *maxContext / *slots // what llama.cpp gives each sequence

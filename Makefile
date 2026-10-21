@@ -1,4 +1,19 @@
-.PHONY: build test shim clean lint-clock bench-single calibrate validate
+.PHONY: build test shim clean lint-clock bench-single calibrate validate sim-sweep bench-policies
+
+# Real-engine spot check of the sim sweep: static vs continuous at 3 rates on
+# the real shim, then quanta-sim on the SAME workload (shared generator) for
+# comparison. Same refusals as bench-single (governor, AC, swap). ~2.7 hours.
+# Smoke-test it first: DRY=1 ./bench/configs/bench_policies.sh (~6 min).
+bench-policies:
+	systemd-inhibit --what=sleep:idle --why="quanta policy bench" \
+	  ./bench/configs/bench_policies.sh
+
+# Static vs continuous across arrival rates, in the simulator. No inhibit, no
+# pinning: virtual time can't be corrupted by a suspend or a busy core, and
+# the same params.json gives the same CSV on any machine. ~25 seconds.
+sim-sweep:
+	./bench/configs/sim_sweep.sh
+	python3 bench/plot/plot_policies.py bench/results/sim/sweep.csv
 
 # Referee for the cost model: real engine at HELD-OUT prompt lengths vs pure
 # prediction. Exits nonzero if worst end-to-end error exceeds 10%. ~4 minutes.
