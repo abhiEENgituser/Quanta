@@ -30,6 +30,7 @@ import (
 type seqState struct {
 	start   int32 // first cached position (0 unless chunked prefill began later)
 	nextPos int32 // next position to be written = tokens currently cached
+	ready   bool  // a token is ready to step: set by Prefill, not by Fork (as in the shim)
 }
 
 // Backend is safe for concurrent use; like the real shim it serves one
@@ -91,6 +92,7 @@ func (b *Backend) Prefill(seq engine.SeqID, tokens []int32, startPos int32) erro
 		b.seqs[seq] = st
 	}
 	st.nextPos = startPos + int32(len(tokens))
+	st.ready = true
 	b.mu.Unlock()
 
 	// Calibration measured whole prompts at startPos 0. A continuation chunk
@@ -118,7 +120,7 @@ func (b *Backend) Step(active []engine.SeqID) (engine.StepResult, error) {
 	var ctxSum int32
 	for _, seq := range active {
 		st, ok := b.seqs[seq]
-		if !ok {
+		if !ok || !st.ready {
 			b.mu.Unlock()
 			return engine.StepResult{}, fmt.Errorf("synthetic: step: sequence %d not prefilled", seq)
 		}
@@ -198,6 +200,27 @@ func (b *Backend) PosRange(seq engine.SeqID) (int32, int32, error) {
 		return -1, -1, nil // empty, matching llama.cpp's convention
 	}
 	return st.start, st.nextPos - 1, nil
+}
+
+// Fork mirrors the shim's rules exactly. It costs no time — a unified cache's
+// seq_cp only updates cell metadata — and shares no memory, because this
+// backend has no pool: KV capacity is the block manager's job, above here.
+func (b *Backend) Fork(src, dst engine.SeqID, n int32) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if src == dst {
+		return fmt.Errorf("synthetic: fork: src == dst")
+	}
+	s, ok := b.seqs[src]
+	if !ok || s.start != 0 || n < 1 || n > s.nextPos {
+		return fmt.Errorf("synthetic: fork: n=%d not within seq %d's cached prefix", n, src)
+	}
+	if _, busy := b.seqs[dst]; busy {
+		return fmt.Errorf("synthetic: fork: dst %d not empty (evict first)", dst)
+	}
+	b.seqs[dst] = &seqState{nextPos: n}
+	return nil
 }
 
 func (b *Backend) Close() error { return nil }

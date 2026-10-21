@@ -153,6 +153,40 @@ func TestPosRangeMatchesBookkeeping(t *testing.T) {
 	}
 }
 
+// Fork follows the shim's rules: prefix only, empty dst, and no token ready
+// until the forked sequence prefills at least one more of its own.
+func TestForkMirrorsShimRules(t *testing.T) {
+	v := clock.NewVirtual(time.Unix(0, 0))
+	be := New(v, testParams())
+	_ = be.Prefill(0, make([]int32, 8), 0)
+
+	if err := be.Fork(0, 1, 9); err == nil {
+		t.Fatal("fork past src's cached positions must fail")
+	}
+	before := v.Now()
+	if err := be.Fork(0, 1, 6); err != nil {
+		t.Fatal(err)
+	}
+	if v.Now() != before {
+		t.Fatal("fork must cost no time: seq_cp is a metadata update")
+	}
+	if min, max, _ := be.PosRange(1); min != 0 || max != 5 {
+		t.Fatalf("forked PosRange = [%d,%d], want [0,5]", min, max)
+	}
+	if err := be.Fork(0, 1, 6); err == nil {
+		t.Fatal("fork onto a non-empty dst must fail")
+	}
+	if _, err := be.Step([]engine.SeqID{1}); err == nil {
+		t.Fatal("stepping a forked seq before it prefills must fail, as in the shim")
+	}
+	if err := be.Prefill(1, make([]int32, 2), 6); err != nil {
+		t.Fatalf("prefill continuing the shared prefix: %v", err)
+	}
+	if _, err := be.Step([]engine.SeqID{1}); err != nil {
+		t.Fatalf("step after prefill: %v", err)
+	}
+}
+
 func TestTokenizeWordCount(t *testing.T) {
 	be := New(clock.NewVirtual(time.Unix(0, 0)), testParams())
 	toks, _ := be.Tokenize("The capital of France is", true)

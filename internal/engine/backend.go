@@ -4,6 +4,14 @@
 // cost-model mock, and the virtual-clock simulator swap with wiring changes only.
 package engine
 
+import "errors"
+
+// ErrNoKVSlot means the engine had no free KV cells for the call. Nothing was
+// written — llama.cpp reserves cells for the whole batch before computing any
+// of it — so the same call can be retried after freeing memory. The one
+// recoverable engine failure: the scheduler's signal to preempt.
+var ErrNoKVSlot = errors.New("engine: no free KV slot")
+
 // SeqID identifies one sequence (one request's KV-cache lane) in the engine.
 // Mirrors llama_seq_id, which is int32.
 type SeqID int32
@@ -30,8 +38,7 @@ type StepResult struct {
 
 // Backend is the step-wise decode contract. It is intentionally dumb: the
 // caller decides who is admitted, who steps, and who is evicted; the backend
-// only executes. Phase 1 exposes exactly what the shim protocol implements —
-// Fork (prefix sharing) joins in Phase 4 when the fork op exists end to end.
+// only executes.
 type Backend interface {
 	// Tokenize converts text to token ids. Separate from Prefill because the
 	// caller needs the token count to make an admission decision before
@@ -55,6 +62,13 @@ type Backend interface {
 	// holds for seq. This is the verification primitive: bookkeeping above this
 	// interface should be asserted against it, not assumed.
 	PosRange(seq SeqID) (min, max int32, err error)
+
+	// Fork makes dst share src's cached positions [0, n) — prefix sharing.
+	// Only a prefix: cached K/V at position p is valid only after exactly the
+	// tokens before p. dst must be empty, and has no token ready afterwards:
+	// Prefill at least one more token (startPos n) before stepping it. The
+	// engine's seq_cp reports nothing, so verify the result with PosRange.
+	Fork(src, dst SeqID, n int32) error
 
 	Close() error
 }

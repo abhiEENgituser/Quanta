@@ -87,6 +87,7 @@ struct engine {
     int                               n_ctx  = 2048; // Total context length across all sequences
     int                               n_seqs = 1;    // Max concurrent conversation streams
     bool                              ignore_eos = false; // Benchmarking: never finish, output length = max_tokens
+    bool                              unified    = false; // One KV pool shared by all seqs (-U); fork needs it
     unordered_map<llama_seq_id, seq_state> seqs; // Per-stream state tracker
 };
 
@@ -140,7 +141,8 @@ static json handle_prefill(engine& eng, const json& req) {
 
     llama_pos start_pos = req.value("start_pos", 0);
     if (start_pos < 0) return err_json("start_pos must be >= 0"); // llama.cpp won't check it for us
-    // Per-SEQUENCE capacity: llama.cpp splits n_ctx across the -q slots, so the limit is n_ctx_seq
+    // Per-SEQUENCE capacity n_ctx_seq: n_ctx/-q when split; all of n_ctx when unified, where a pool
+    // shared with other seqs can still run out first — that surfaces as decode rc 1, writing nothing
     if (start_pos + (llama_pos)toks.size() > (llama_pos)llama_n_ctx_seq(eng.ctx)) return err_json("exceeds per-seq ctx");
 
     // Build the prefill batch
@@ -180,6 +182,12 @@ static json handle_step(engine& eng, const json& req) {
             return err_json("seq would exceed per-seq ctx: " + to_string(seq));
     }
 
+    // Snapshot for rollback: STEP A consumes pending tokens before the decode can fail. On rc 1
+    // (no KV slot) llama.cpp has written nothing, so restoring this makes the whole step a no-op
+    // the caller can retry after freeing memory
+    vector<pair<llama_seq_id, seq_state>> saved;
+    for (llama_seq_id seq : active) saved.push_back({seq, eng.seqs[seq]});
+
     json out_tokens = json::array();
     eng.batch.n_tokens = 0;
     vector<pair<llama_seq_id, int32_t>> owners;
@@ -218,7 +226,10 @@ static json handle_step(engine& eng, const json& req) {
     // STEP B: Run forward pass for all active tokens together, then sample next tokens
     if (eng.batch.n_tokens > 0) {
         int32_t rc = llama_decode(eng.ctx, eng.batch);
-        if (rc != 0) return decode_err("llama_decode failed during step", rc);
+        if (rc != 0) {
+            for (auto& [seq, st] : saved) eng.seqs[seq] = st;
+            return decode_err("llama_decode failed during step", rc);
+        }
 
         // Sample each sequence's NEXT token from its specific slot while logits are fresh
         for (auto& [seq, slot] : owners) {
@@ -252,6 +263,36 @@ static json handle_pos_range(engine& eng, const json& req) {
     return {{"ok", true}, {"min", llama_memory_seq_pos_min(mem, seq)}, {"max", llama_memory_seq_pos_max(mem, seq)}};
 }
 
+// "fork": dst shares src's cached positions [0, n) — prefix sharing. In a unified cache seq_cp
+// just tags the existing cells with dst's id: no data moves, both read the same K/V. In a split
+// cache it copies whole streams and ASSERTS (aborts the process) on a partial range, so refuse
+static json handle_fork(engine& eng, const json& req) {
+    if (!eng.unified) return err_json("fork needs a unified KV cache (start the shim with -U)");
+    llama_seq_id src = req.value("src", -1), dst = req.value("dst", -1);
+    if (src < 0 || src >= eng.n_seqs || dst < 0 || dst >= eng.n_seqs) return err_json("seq out of range");
+    if (src == dst) return err_json("src == dst");
+    llama_pos n = req.value("n", 0);
+
+    // Only a prefix: K/V at position p is valid only after exactly the tokens before p
+    llama_memory_t mem = llama_get_memory(eng.ctx);
+    if (llama_memory_seq_pos_min(mem, src) != 0 || n < 1 || n > llama_memory_seq_pos_max(mem, src) + 1)
+        return err_json("n must be within src's cached prefix");
+    if (llama_memory_seq_pos_max(mem, dst) != -1) return err_json("dst not empty (evict first)");
+
+    llama_memory_seq_cp(mem, src, dst, 0, n);
+    // Cached but no logits: dst must prefill at least one more token (start_pos n) before a step
+    seq_state st;
+    st.next_pos = n;
+    eng.seqs[dst] = st;
+    return {{"ok", true}};
+}
+
+// "info": the engine's actual shape, as llama.cpp configured it (n_ctx is padded up from -c)
+static json handle_info(engine& eng) {
+    return {{"ok", true}, {"n_ctx", llama_n_ctx(eng.ctx)}, {"n_ctx_seq", llama_n_ctx_seq(eng.ctx)},
+            {"n_seq_max", eng.n_seqs}, {"unified", eng.unified}};
+}
+
 // Route JSON request to proper handler function based on the "op" field
 static json dispatch(engine& eng, const string& body) {
     try {
@@ -262,7 +303,9 @@ static json dispatch(engine& eng, const string& body) {
         if (op == "step")      return handle_step(eng, req);
         if (op == "evict")     return handle_evict(eng, req);
         if (op == "pos_range") return handle_pos_range(eng, req);
-        if (op == "echo")      { req["ok"] = true; return req; }
+        if (op == "fork")      return handle_fork(eng, req);
+        if (op == "info")      return handle_info(eng);
+        if (op == "echo")     { req["ok"] = true; return req; }
         return err_json("unknown op: " + op);
     } catch (const exception& e) {
         return err_json(e.what());
@@ -275,7 +318,7 @@ static json dispatch(engine& eng, const string& body) {
 int main(int argc, char** argv) {
     string model_path, sock_path = "/tmp/quanta.sock";
     int n_ctx = 2048, n_seqs = 1, n_threads = 0; // 0 threads = llama.cpp default (4)
-    bool ignore_eos = false;
+    bool ignore_eos = false, unified = false;
 
     for (int i = 1; i < argc; ++i) {
         string a = argv[i];
@@ -285,10 +328,11 @@ int main(int argc, char** argv) {
         else if (a == "-q" && i + 1 < argc) n_seqs = stoi(argv[++i]);
         else if (a == "-t" && i + 1 < argc) n_threads = stoi(argv[++i]);
         else if (a == "-E") ignore_eos = true;
+        else if (a == "-U") unified = true;
         else { fprintf(stderr, "unknown or incomplete flag: %s\n", a.c_str()); return 1; } // never ignore a flag silently
     }
     if (model_path.empty() || n_ctx <= 0 || n_seqs < 1 || n_threads < 0) {
-        fprintf(stderr, "usage: quanta_shim -m model.gguf [-s sock] [-c n_ctx] [-q n_seqs] [-t threads] [-E ignore eos]\n");
+        fprintf(stderr, "usage: quanta_shim -m model.gguf [-s sock] [-c n_ctx] [-q n_seqs] [-t threads] [-E ignore eos] [-U unified kv]\n");
         return 1;
     }
 
@@ -301,6 +345,7 @@ int main(int argc, char** argv) {
     eng.n_ctx = n_ctx;
     eng.n_seqs = n_seqs;
     eng.ignore_eos = ignore_eos;
+    eng.unified = unified;
     eng.model = llama_model_load_from_file(model_path.c_str(), llama_model_default_params());
     if (!eng.model) return 1;
 
@@ -308,7 +353,8 @@ int main(int argc, char** argv) {
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = n_ctx;
     cparams.n_batch = n_ctx;
-    cparams.n_seq_max = n_seqs; // Partition KV cache across up to n_seqs streams
+    cparams.n_seq_max = n_seqs;   // Up to n_seqs concurrent sequences...
+    cparams.kv_unified = unified; // ...each with its own n_ctx/n_seqs partition, or all sharing one n_ctx pool
     if (n_threads > 0) {
         cparams.n_threads       = n_threads; // decode pool (one token per sequence)
         cparams.n_threads_batch = n_threads; // prefill pool (many tokens at once)
@@ -322,6 +368,8 @@ int main(int argc, char** argv) {
 
     // Bind and listen on local Unix domain socket
     sockaddr_un addr{};
+    // sun_path is 108 bytes: strncpy would silently truncate a longer path and bind somewhere else
+    if (sock_path.size() >= sizeof(addr.sun_path)) { fprintf(stderr, "socket path too long (max %zu): %s\n", sizeof(addr.sun_path) - 1, sock_path.c_str()); return 1; }
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, sock_path.c_str(), sizeof(addr.sun_path) - 1);
     unlink(sock_path.c_str()); // Remove leftover socket file if program crashed earlier
@@ -332,8 +380,8 @@ int main(int argc, char** argv) {
     if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("bind");   return 1; }
     if (listen(srv, 1) < 0)                                  { perror("listen"); return 1; } // Single-client queue
 
-    fprintf(stderr, "quanta_shim: listening on %s (threads=%d, seqs=%d, n_ctx=%d, n_ctx_seq=%u, ignore_eos=%d)\n",
-            sock_path.c_str(), cparams.n_threads, n_seqs, n_ctx, llama_n_ctx_seq(eng.ctx), ignore_eos);
+    fprintf(stderr, "quanta_shim: listening on %s (threads=%d, seqs=%d, n_ctx=%d, n_ctx_seq=%u, ignore_eos=%d, unified=%d)\n",
+            sock_path.c_str(), cparams.n_threads, n_seqs, n_ctx, llama_n_ctx_seq(eng.ctx), ignore_eos, unified);
 
     // Accept loop: process one client request at a time synchronously
     while (true) {

@@ -43,6 +43,12 @@ func (e *OpError) Error() string {
 	return fmt.Sprintf("shim: %s: %s", e.Op, e.Msg)
 }
 
+// Is lets callers above the engine seam test errors.Is(err, engine.ErrNoKVSlot)
+// without knowing this package or llama.cpp's return codes.
+func (e *OpError) Is(target error) bool {
+	return target == engine.ErrNoKVSlot && e.DecodeRC == 1
+}
+
 // Client speaks the protocol over one connection. Safe for concurrent use: the
 // protocol is strictly synchronous, so a mutex serialises callers — matching
 // the shim, which serves exactly one request at a time anyway.
@@ -237,4 +243,32 @@ func (c *Client) PosRange(seq engine.SeqID) (min, max int32, err error) {
 		return 0, 0, err
 	}
 	return resp.Min, resp.Max, nil
+}
+
+func (c *Client) Fork(src, dst engine.SeqID, n int32) error {
+	req := struct {
+		Op  string `json:"op"`
+		Src int32  `json:"src"`
+		Dst int32  `json:"dst"`
+		N   int32  `json:"n"`
+	}{"fork", int32(src), int32(dst), n}
+
+	return c.call("fork", req, nil)
+}
+
+// Info is the engine's actual shape. Not part of engine.Backend: only the
+// real engine has a configuration to report.
+type Info struct {
+	NCtx    int  `json:"n_ctx"`     // total KV cells (llama.cpp pads -c up)
+	NCtxSeq int  `json:"n_ctx_seq"` // most one sequence can hold
+	NSeqMax int  `json:"n_seq_max"`
+	Unified bool `json:"unified"`
+}
+
+func (c *Client) Info() (Info, error) {
+	var resp Info
+	err := c.call("info", struct {
+		Op string `json:"op"`
+	}{"info"}, &resp)
+	return resp, err
 }

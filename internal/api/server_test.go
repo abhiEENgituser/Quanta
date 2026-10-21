@@ -48,8 +48,9 @@ func (f *fakeBackend) Evict(engine.SeqID, int32, int32) (bool, error) {
 	f.evicts++
 	return true, nil
 }
-func (f *fakeBackend) PosRange(engine.SeqID) (int32, int32, error) { return 0, 4, nil }
-func (f *fakeBackend) Close() error                                { return nil }
+func (f *fakeBackend) PosRange(engine.SeqID) (int32, int32, error)  { return 0, 4, nil }
+func (f *fakeBackend) Fork(engine.SeqID, engine.SeqID, int32) error { return nil }
+func (f *fakeBackend) Close() error                                 { return nil }
 
 // newServer wires what quantad wires — scheduler, driver goroutine, server —
 // so these tests exercise the real concurrency, under -race.

@@ -147,6 +147,12 @@ That distinction matters: `1` means no KV slot was available and is potentially 
 freeing memory and retrying, while `-1` means the batch itself was invalid and retrying is
 pointless. See *`llama_decode`'s own partial-failure semantics* below.
 
+`1` is recoverable **exactly**: llama.cpp reserves cells for every ubatch before computing any of
+them (`init_batch` → `prepare`), so a `1` has written nothing. The shim matches that at its own
+level: `step` snapshots each sequence's pending token and position before consuming them, and
+restores the snapshot on any decode failure. After a `1`, the caller frees memory and sends the
+same `step` again. Go sees this as `errors.Is(err, engine.ErrNoKVSlot)`.
+
 ### `evict`
 
 ```json
@@ -166,6 +172,55 @@ possible." Collapsing them would discard the signal the block manager's fallback
 In Phase 1 this is how a sequence gets reset between requests: `{"seq":0,"p0":0,"p1":-1}` clears
 it completely.
 
+### `pos_range`
+
+```json
+→ {"op":"pos_range","seq":0}
+← {"ok":true,"min":0,"max":4}
+```
+
+What the cache **actually** holds for a sequence (`llama_memory_seq_pos_min/max`; `-1/-1` =
+empty). Go keeps its own accounting; this is how that accounting is checked against reality.
+
+### `fork` (Phase 4)
+
+```json
+→ {"op":"fork","src":0,"dst":1,"n":4}
+← {"ok":true}
+```
+
+`dst` now shares `src`'s cached positions `[0, n)` — prefix sharing, via `llama_memory_seq_cp`.
+
+- **Unified cache only** (shim started with `-U`). In a unified cache `seq_cp` adds `dst`'s id to
+  the existing cells: no data moves, both sequences read the same K/V. In a split cache each
+  sequence has its own stream, and `seq_cp` copies whole streams — it `GGML_ASSERT`s (aborts the
+  process) on a partial range. The shim refuses rather than let one request kill it.
+- **Only a prefix.** Cached K/V at position `p` is valid only after exactly the tokens before
+  `p`, so `n` must lie within `src`'s cached range starting at 0. `dst` must be empty.
+- **No token ready afterwards.** The fork copies cells, not logits: `dst` must `prefill` at least
+  one more token (at `start_pos: n`) before it can `step`. A fully cached prompt still recomputes
+  its last token.
+- `seq_cp` returns `void` (Constraint 2), so verify with `pos_range(dst)`.
+
+### `info`
+
+```json
+→ {"op":"info"}
+← {"ok":true,"n_ctx":2048,"n_ctx_seq":2048,"n_seq_max":4,"unified":true}
+```
+
+The engine's shape as llama.cpp configured it (`n_ctx` is padded up from `-c`). `n_ctx_seq` is
+`n_ctx / n_seq_max` when split, all of `n_ctx` when unified — where the shared pool can still run
+out first, which `prefill`/`step` report as `decode_rc: 1`.
+
+### Unified vs split: the measured price
+
+A unified cache is one attention buffer for every sequence. Each sequence's attention runs over
+all used cells (others masked out), not just its own, so batched steps cost more as total
+occupancy grows. A first rough check (B=4, equal contexts, noisy machine) put unified 10–25% above
+split; single-sequence steps were unchanged. The cost model is calibrated on split and must be
+re-fitted under `-U` before the simulator prices Phase 4 runs.
+
 ## Engine state outlives the connection
 
 Sequences, their cached tokens, and their positions belong to the **shim process**, not to the
@@ -175,13 +230,6 @@ This is deliberate — a scheduler would not want a transient connection drop to
 every in-flight sequence's KV cache. But it means the client owns cleanup: prefilling into a
 position range a sequence already occupies fails with `decode_rc: -1` (invalid batch), not with a
 helpful message about reuse. Either `evict` before reusing a sequence id, or allocate a fresh one.
-
-## Not in Phase 1
-
-`fork` (prefix sharing via `seq_cp`) and `pos_range` (bookkeeping verification via
-`pos_min`/`pos_max`) are part of the `Backend` interface but are not needed until Phase 4. They
-are omitted rather than stubbed — an unimplemented message that returns success is worse than one
-that does not exist.
 
 ## Naming note
 

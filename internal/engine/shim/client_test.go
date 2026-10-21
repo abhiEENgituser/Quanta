@@ -2,13 +2,22 @@ package shim
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"sync"
 	"testing"
 
 	"github.com/abhiEENgituser/Quanta/internal/engine"
 )
 
-const sock = "/tmp/quanta.sock"
+// QUANTA_SOCK points the suite at a differently configured shim (the
+// full-cache test needs a tiny unified one).
+var sock = func() string {
+	if s := os.Getenv("QUANTA_SOCK"); s != "" {
+		return s
+	}
+	return "/tmp/quanta.sock"
+}()
 
 // The recorded greedy output for "The capital of France is" — same golden text
 // probe.cpp produces and the Python suite verifies. Greedy sampling is
@@ -210,6 +219,137 @@ func TestInterleavedSequencesMatchSolo(t *testing.T) {
 	}
 	if string(batchB) != string(soloB) {
 		t.Errorf("seq B diverged under batching:\n solo:  %q\n batch: %q", soloB, batchB)
+	}
+}
+
+// The scheduler sees only engine errors; decode_rc 1 must read as ErrNoKVSlot
+// through any wrapping, and nothing else may.
+func TestNoKVSlotIsRecognisable(t *testing.T) {
+	full := fmt.Errorf("sched: step: %w", &OpError{Op: "step", Msg: "x", DecodeRC: 1})
+	if !errors.Is(full, engine.ErrNoKVSlot) {
+		t.Fatal("decode_rc 1 must match engine.ErrNoKVSlot")
+	}
+	if errors.Is(&OpError{Op: "step", Msg: "x", DecodeRC: -1}, engine.ErrNoKVSlot) {
+		t.Fatal("decode_rc -1 (invalid batch) must not look recoverable")
+	}
+}
+
+// TestForkSharesPrefix: seq 1 is forked from 4 of seq 0's 5 prompt tokens and
+// prefills only the last one itself. Same prompt, same greedy decoding — so
+// it must produce the golden text exactly, as seq 0 does, in the same batch.
+// Wrong shared cells, wrong positions, or attention leaking between the two
+// would all break the equality. Requires the shim started with -U and -q 2+.
+func TestForkSharesPrefix(t *testing.T) {
+	c := dialOrSkip(t)
+	reset(t, c, 0)
+	reset(t, c, 1)
+
+	toks, err := c.Tokenize("The capital of France is", true)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	if err := c.Prefill(0, toks, 0); err != nil {
+		t.Fatalf("prefill: %v", err)
+	}
+
+	n := int32(len(toks) - 1)
+	if err := c.Fork(0, 1, n); err != nil {
+		var opErr *OpError
+		if errors.As(err, &opErr) {
+			t.Skipf("shim not started with -U and -q 2+: %v", err)
+		}
+		t.Fatalf("fork: %v", err)
+	}
+	// seq_cp reports nothing, so this is the only evidence the fork happened.
+	if min, max, _ := c.PosRange(1); min != 0 || max != n-1 {
+		t.Fatalf("after fork, pos_range(1) = [%d,%d], want [0,%d]", min, max, n-1)
+	}
+	if _, err := c.Step([]engine.SeqID{1}); err == nil {
+		t.Fatal("stepping a forked seq before it prefills must fail: it has no logits")
+	}
+	if err := c.Prefill(1, toks[n:], n); err != nil {
+		t.Fatalf("prefill continuing the shared prefix: %v", err)
+	}
+
+	out := map[engine.SeqID][]byte{}
+	for i := 0; i < 20; i++ {
+		res, err := c.Step([]engine.SeqID{0, 1})
+		if err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+		for _, tok := range res.Tokens {
+			out[tok.Seq] = append(out[tok.Seq], tok.Piece...)
+		}
+	}
+	if string(out[0]) != golden {
+		t.Errorf("seq 0 diverged from golden:\n got: %q\nwant: %q", out[0], golden)
+	}
+	if string(out[1]) != string(out[0]) {
+		t.Errorf("forked seq diverged from its source:\n src:  %q\n fork: %q", out[0], out[1])
+	}
+}
+
+// TestFullCacheIsRecoverable: running out of KV cells must be decode_rc 1
+// with NOTHING changed — neither llama.cpp's cache nor the shim's own state —
+// so the scheduler can free memory and retry. Needs a tiny unified shim:
+//
+//	./shim/build/quanta_shim -m models/qwen2.5-0.5b-q4km.gguf -s /tmp/quanta-small.sock -U -q 2 -c 256
+//	QUANTA_SOCK=/tmp/quanta-small.sock go test ./internal/engine/shim -run FullCache -v
+func TestFullCacheIsRecoverable(t *testing.T) {
+	c := dialOrSkip(t)
+	info, err := c.Info()
+	if err != nil {
+		t.Fatalf("info: %v", err)
+	}
+	if !info.Unified || info.NCtx > 512 || info.NSeqMax < 2 {
+		t.Skipf("needs a small unified shim (-U -q 2 -c 256), got %+v", info)
+	}
+	reset(t, c, 0)
+	reset(t, c, 1)
+
+	fill := func(n int) []int32 { // any in-vocab ids will do; content is irrelevant here
+		toks := make([]int32, n)
+		for i := range toks {
+			toks[i] = int32(100 + i%50)
+		}
+		return toks
+	}
+
+	// 1. A prefill that cannot fit: seq 0 holds 3/4 of the pool, seq 1 asks for half.
+	a := info.NCtx * 3 / 4
+	if err := c.Prefill(0, fill(a), 0); err != nil {
+		t.Fatalf("prefill 0: %v", err)
+	}
+	if err := c.Prefill(1, fill(info.NCtx/2), 0); !errors.Is(err, engine.ErrNoKVSlot) {
+		t.Fatalf("prefill past the pool: want ErrNoKVSlot, got %v", err)
+	}
+	if min, max, _ := c.PosRange(1); min != -1 || max != -1 {
+		t.Fatalf("failed prefill left cells behind: pos_range(1) = [%d,%d]", min, max)
+	}
+
+	// 2. A step that cannot fit: fill the pool exactly, then ask for 2 more cells.
+	if err := c.Prefill(1, fill(info.NCtx-a), 0); err != nil {
+		t.Fatalf("prefill 1 to exactly full: %v", err)
+	}
+	if _, err := c.Step([]engine.SeqID{0, 1}); !errors.Is(err, engine.ErrNoKVSlot) {
+		t.Fatalf("step on a full pool: want ErrNoKVSlot, got %v", err)
+	}
+	if _, max, _ := c.PosRange(0); max != int32(a)-1 {
+		t.Fatalf("failed step moved seq 0: pos_range max = %d, want %d", max, a-1)
+	}
+
+	// 3. Free memory, retry: seq 0 still has its pending token, so it steps.
+	// Without the shim's rollback the failed step would have consumed it.
+	reset(t, c, 1)
+	res, err := c.Step([]engine.SeqID{0})
+	if err != nil {
+		t.Fatalf("retry after freeing memory: %v", err)
+	}
+	if len(res.Tokens) != 1 {
+		t.Fatalf("retry returned %d tokens, want 1", len(res.Tokens))
+	}
+	if _, max, _ := c.PosRange(0); max != int32(a) {
+		t.Fatalf("after retry pos_range max = %d, want %d", max, a)
 	}
 }
 
