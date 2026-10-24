@@ -194,3 +194,63 @@ func TestTokenizeWordCount(t *testing.T) {
 		t.Fatalf("canonical prompt tokenized to %d, want 5 (matches the real tokenizer)", len(toks))
 	}
 }
+
+// Unified pricing in exact arithmetic. What it pins down: a sequence pays
+// for its own context in full, and for its neighbours' memory only through
+// the mask scan. Seq 1's step costs 256us more while seq 0's 300 tokens sit
+// in the pool (n_kv 512, not 256) — and nothing else.
+func TestUnifiedPricesTheWholePool(t *testing.T) {
+	p := testParams()
+	if _, err := NewUnified(clock.NewVirtual(time.Unix(0, 0)), p); err == nil {
+		t.Fatal("NewUnified without a unified block must refuse, not fall back to split prices")
+	}
+	p.Unified = &costmodel.Unified{
+		// base: B=1 20ms, B=2 25ms; 2us per attended cell; 1us per B·n_kv
+		Step: costmodel.Linear{Terms: costmodel.StepTerms(2), InterceptUS: 20_000, CoefUS: []float64{5_000, 2, 1}},
+		// 10ms + 8ms·n; 1us per attended cell; 0.25us per n·n_kv
+		Prefill:  costmodel.Linear{Terms: costmodel.PrefillTerms, InterceptUS: 10_000, CoefUS: []float64{8_000, 1, 0.25}},
+		BatchMax: 2,
+	}
+	v := clock.NewVirtual(time.Unix(0, 0))
+	be, err := NewUnified(v, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := func(what string, op func() error, wantUS int) {
+		t.Helper()
+		before := v.Now()
+		if err := op(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if got, want := v.Now().Sub(before), time.Duration(wantUS)*time.Microsecond; got != want {
+			t.Errorf("%s cost %v, want exactly %v", what, got, want)
+		}
+	}
+	prefill := func(seq engine.SeqID, n, start int) func() error {
+		return func() error { return be.Prefill(seq, make([]int32, n), int32(start)) }
+	}
+	step := func(seqs ...engine.SeqID) func() error {
+		return func() error { _, err := be.Step(seqs); return err }
+	}
+
+	// attended 300·301/2 = 45150; 300 cells -> n_kv 512
+	cost("prefill 300", prefill(0, 300, 0), 10_000+2_400_000+45_150+38_400)
+	// attended 55; 310 cells -> n_kv 512
+	cost("prefill 10", prefill(1, 10, 0), 10_000+80_000+55+1_280)
+	// B=1, ctx 10 -> attended 11; 311 cells -> n_kv 512
+	cost("step seq 1 beside seq 0", step(1), 20_000+22+512)
+	if _, err := be.Evict(0, 0, -1); err != nil {
+		t.Fatal(err)
+	}
+	// ctx 11 -> attended 12; 12 cells -> n_kv 256: only the mask scan changed
+	cost("step seq 1 alone", step(1), 20_000+24+256)
+	// A continuation: 4 tokens at positions 12..15 attend 4·12 + 10 = 58
+	cost("continue seq 1", prefill(1, 4, 12), 10_000+32_000+58+256)
+	// B=2: ctx 16 and 1 -> attended 19; 19 cells -> n_kv 256
+	_ = be.Prefill(2, []int32{7}, 0)
+	cost("step B=2", step(1, 2), 25_000+38+512)
+	// B=3 is past the table (BatchMax 2): base extends the slope, 25ms + 5ms.
+	// ctx 17, 2, 1 -> attended 23; 23 cells -> n_kv 256
+	_ = be.Prefill(3, []int32{7}, 0)
+	cost("step B=3, extrapolated", step(1, 2, 3), 30_000+46+768)
+}

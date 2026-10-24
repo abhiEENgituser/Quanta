@@ -25,8 +25,9 @@ import (
 	"github.com/abhiEENgituser/Quanta/internal/workload"
 )
 
-// The batch curve in params.json was measured at B = 1..6 (see its meta.notes).
-// Beyond that the sim would be extrapolating the line it is judged on.
+// The split batch curve in params.json was measured at B = 1..6 (see its
+// meta.notes). Beyond that the sim would be extrapolating the line it is
+// judged on. The unified block carries its own range.
 const maxCalibratedBatch = 6
 
 type simConfig struct {
@@ -35,7 +36,7 @@ type simConfig struct {
 	Slots        int
 	Ctx          int  // engine n_ctx: the KV pool
 	BlockSize    int  // KV accounting block, tokens
-	Split        bool // model a split cache: each sequence capped at Ctx / Slots
+	Split        bool // model a split cache: each sequence capped at Ctx / Slots, priced per partition
 	Verify       bool // bookkeeping-drift check every tick (free on the synthetic backend)
 	Rate         float64
 	Requests     int
@@ -113,17 +114,17 @@ func main() {
 	default:
 		log.Fatalf("unknown -policy %q", *policy)
 	}
-	if *slots > maxCalibratedBatch {
-		fmt.Fprintf(os.Stderr, "WARNING: -slots %d > %d: batched steps beyond B=%d are EXTRAPOLATED from the batch line\n",
-			*slots, maxCalibratedBatch, maxCalibratedBatch)
-	}
-
-	wallStart := time.Now()
-	res, err := simulate(simConfig{
+	cfg := simConfig{
 		Params: p, Policy: pol, Slots: *slots, Ctx: *ctx, BlockSize: *kvBlock, Split: *split, Verify: *verify, Rate: *rate,
 		Requests: *requests, PromptTokens: *promptTok, OutMin: *outMin, OutMax: *outMax,
 		Warmup: *warmup, Seed: *seed,
-	})
+	}
+	for _, w := range extrapolations(cfg) {
+		fmt.Fprintln(os.Stderr, "WARNING: "+w)
+	}
+
+	wallStart := time.Now()
+	res, err := simulate(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -134,6 +135,28 @@ func main() {
 		return
 	}
 	report(res, wall)
+}
+
+// extrapolations lists where cfg asks the cost model for prices outside the
+// range it was measured on. The sim still runs; the reader is told.
+func extrapolations(cfg simConfig) []string {
+	var out []string
+	if cfg.Split {
+		if cfg.Slots > maxCalibratedBatch {
+			out = append(out, fmt.Sprintf("-slots %d > %d: split batched steps beyond B=%d are EXTRAPOLATED from the batch line",
+				cfg.Slots, maxCalibratedBatch, maxCalibratedBatch))
+		}
+		return out
+	}
+	if u := cfg.Params.Unified; u != nil {
+		if cfg.Slots > u.BatchMax {
+			out = append(out, fmt.Sprintf("-slots %d > %d: unified steps beyond B=%d are EXTRAPOLATED", cfg.Slots, u.BatchMax, u.BatchMax))
+		}
+		if cfg.Ctx > u.PoolCells {
+			out = append(out, fmt.Sprintf("-ctx %d > %d: n_kv beyond the calibrated pool is EXTRAPOLATED", cfg.Ctx, u.PoolCells))
+		}
+	}
+	return out
 }
 
 // simulate is the whole experiment: generate a seeded Poisson workload, then
@@ -161,7 +184,15 @@ func simulate(cfg simConfig) (simResult, error) {
 
 	vclk := clock.NewVirtual(time.Unix(0, 0))
 	start := vclk.Now()
+	// The cache shape decides the price list, not just the admission cap: in
+	// a unified pool every op pays for all the cells in use.
 	be := synthetic.New(vclk, cfg.Params)
+	if !cfg.Split {
+		var err error
+		if be, err = synthetic.NewUnified(vclk, cfg.Params); err != nil {
+			return simResult{}, fmt.Errorf("%w — or pass -split to model a split cache", err)
+		}
+	}
 	s, err := sched.New(be, vclk, scfg)
 	if err != nil {
 		return simResult{}, err

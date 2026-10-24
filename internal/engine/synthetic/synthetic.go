@@ -11,10 +11,18 @@
 // Keeping mock and sim as one type is a locked roadmap decision: two separate
 // implementations would drift apart, and then the simulator validates nothing.
 //
-// The backend is honest about its calibration boundaries: multi-sequence
-// batches are refused (the batch-size cost curve is Phase 3 work), and
-// chunked prefill is priced as an independent prefill (documented limit).
-// A cost model that silently guesses outside its data is how simulations lie.
+// Two cache shapes, matching the shim's two modes:
+//
+//	New        -> split: each sequence attends over its own partition, so an
+//	              op's price depends only on the sequences in it
+//	NewUnified -> unified (-U): one shared pool. An op pays for its own
+//	              sequences' context, plus a mask scan across the cells ALL
+//	              sequences occupy, including ones not in the batch
+//
+// The backend is honest about its calibration boundaries: it refuses to price
+// what its params were never measured on (a batch without the batch curve, a
+// unified cache without the unified block) rather than guess. A cost model
+// that silently guesses outside its data is how simulations lie.
 package synthetic
 
 import (
@@ -37,8 +45,9 @@ type seqState struct {
 // operation at a time (the real engine is serial — pretending otherwise would
 // make the fake more capable than the thing it imitates).
 type Backend struct {
-	clk clock.Clock
-	p   costmodel.Params
+	clk     clock.Clock
+	p       costmodel.Params
+	unified *costmodel.Unified // nil: split pricing
 
 	mu   sync.Mutex
 	seqs map[engine.SeqID]*seqState
@@ -48,6 +57,37 @@ var _ engine.Backend = (*Backend)(nil)
 
 func New(clk clock.Clock, p costmodel.Params) *Backend {
 	return &Backend{clk: clk, p: p, seqs: make(map[engine.SeqID]*seqState)}
+}
+
+// NewUnified prices a unified cache. It needs the params' unified block: the
+// split lines would under-price every op, and by how much depends on exactly
+// the occupancy the simulator is meant to explore.
+func NewUnified(clk clock.Clock, p costmodel.Params) (*Backend, error) {
+	if p.Unified == nil {
+		return nil, fmt.Errorf("synthetic: params carry no unified block (run make calibrate)")
+	}
+	b := New(clk, p)
+	b.unified = p.Unified
+	return b, nil
+}
+
+// Cells reports how many KV cells the pool holds, all sequences together.
+func (b *Backend) Cells() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cells()
+}
+
+// cells is what sets n_kv in a unified cache. Holes are not modelled —
+// llama.cpp's real n_kv follows the highest occupied cell, which churn can
+// push above the count — and neither is prefix sharing: a forked sequence is
+// counted as owning its prefix. Callers hold mu.
+func (b *Backend) cells() int {
+	n := 0
+	for _, st := range b.seqs {
+		n += int(st.nextPos - st.start)
+	}
+	return n
 }
 
 // Tokenize models token counts, not token identity: one token per
@@ -93,12 +133,18 @@ func (b *Backend) Prefill(seq engine.SeqID, tokens []int32, startPos int32) erro
 	}
 	st.nextPos = startPos + int32(len(tokens))
 	st.ready = true
+	cost := b.p.Prefill.At(float64(len(tokens)))
+	if b.unified != nil {
+		// Priced on the pool as it stands once this prompt is placed.
+		cost = b.unified.PrefillAt(len(tokens), int(startPos), b.cells())
+	}
 	b.mu.Unlock()
 
-	// Calibration measured whole prompts at startPos 0. A continuation chunk
-	// is priced as if independent — attention back into the existing cache is
-	// NOT modelled. Documented limit; revisit with Phase 3's chunked prefill.
-	b.clk.Sleep(b.p.Prefill.At(float64(len(tokens))))
+	// Split calibration measured whole prompts at startPos 0, so there a
+	// continuation chunk is priced as if independent — attention back into
+	// its own cache is NOT modelled (documented limit). Unified pricing does
+	// see it, through n_kv.
+	b.clk.Sleep(cost)
 	return nil
 }
 
@@ -106,7 +152,7 @@ func (b *Backend) Step(active []engine.SeqID) (engine.StepResult, error) {
 	if len(active) == 0 {
 		return engine.StepResult{}, fmt.Errorf("synthetic: step: empty active set")
 	}
-	if len(active) > 1 && b.p.StepBatch.N == 0 {
+	if len(active) > 1 && b.unified == nil && b.p.StepBatch.N == 0 {
 		// No batch curve in the params file — refuse rather than guess. A cost
 		// model that invents numbers outside its calibration is how
 		// simulations lie about exactly the question they exist to answer.
@@ -116,14 +162,18 @@ func (b *Backend) Step(active []engine.SeqID) (engine.StepResult, error) {
 	}
 
 	b.mu.Lock()
-	res := engine.StepResult{Tokens: make([]engine.Token, 0, len(active))}
-	var ctxSum int32
+	// Checked before anything moves: a refused step leaves every sequence as it
+	// was, as the shim's rollback does.
 	for _, seq := range active {
-		st, ok := b.seqs[seq]
-		if !ok || !st.ready {
+		if st, ok := b.seqs[seq]; !ok || !st.ready {
 			b.mu.Unlock()
 			return engine.StepResult{}, fmt.Errorf("synthetic: step: sequence %d not prefilled", seq)
 		}
+	}
+	res := engine.StepResult{Tokens: make([]engine.Token, 0, len(active))}
+	var ctxSum int32
+	for _, seq := range active {
+		st := b.seqs[seq]
 		ctx := st.nextPos // tokens cached when this step runs
 		ctxSum += ctx
 		st.nextPos++
@@ -136,9 +186,13 @@ func (b *Backend) Step(active []engine.SeqID) (engine.StepResult, error) {
 			Piece: []byte(fmt.Sprintf(" t%d", ctx)),
 		})
 	}
+	cost := b.stepCost(len(active), ctxSum)
+	if b.unified != nil {
+		cost = b.unified.StepAt(len(active), int(ctxSum), b.cells())
+	}
 	b.mu.Unlock()
 
-	b.clk.Sleep(b.stepCost(len(active), ctxSum))
+	b.clk.Sleep(cost)
 	return res, nil
 }
 

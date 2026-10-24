@@ -10,6 +10,9 @@
 // warmup, shuffled order, per-x medians across sweeps) because both sides of
 // a comparison must be taken under the same conditions.
 //
+// -mode churn (churn.go) is the unified-cache referee: the scheduler itself
+// under churn, every op priced by a synthetic twin.
+//
 // Exit code is the verdict: nonzero if end-to-end disagreement exceeds the
 // threshold. Per-op tables and a CSV for plotting go to bench/results/.
 package main
@@ -41,12 +44,25 @@ func main() {
 		warmFor = flag.Duration("thermal-warmup", 45*time.Second, "sustained load before recording")
 		outCSV  = flag.String("out", "bench/results/validation.csv", "comparison CSV")
 		maxErr  = flag.Float64("max-e2e-err", 10.0, "fail threshold, percent")
+
+		mode     = flag.String("mode", "lines", "lines: held-out lengths, one sequence | churn: the scheduler under churn on a unified shim")
+		slots    = flag.Int("slots", 8, "concurrent sequences (mode=churn)")
+		duration = flag.Duration("duration", 4*time.Minute, "recorded churn (mode=churn)")
+		churnCSV = flag.String("churn-out", "bench/results/validation_churn.csv", "per-op CSV (mode=churn)")
 	)
 	flag.Parse()
 
 	p, err := costmodel.Load(*params)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if *mode == "churn" {
+		runChurn(*socket, p, churnOpts{
+			slots: *slots, duration: *duration, warmFor: *warmFor, seed: 1,
+			promptLo: 16, promptHi: 256, outLo: 16, outHi: 256,
+			outCSV: *churnCSV, maxErr: *maxErr,
+		})
+		return
 	}
 
 	var lens []int

@@ -24,11 +24,13 @@ mkdir -p bench/bin "$(dirname "$OUT")"
 go build -o bench/bin/quanta-sim ./cmd/quanta-sim
 
 # quanta-sim's row has no seed column (one run, one seed); the sweep adds it.
+# -split: this sweep models the cache its real spot check ran on (the shim
+# without -U), priced by the split lines. The unified model is Phase 4's.
 echo "seed,$(bench/bin/quanta-sim -csv-header)" > "$OUT"
 for rate in $RATES; do
     for seed in $SEEDS; do
         for policy in $POLICIES; do
-            echo "$seed,$(bench/bin/quanta-sim -policy "$policy" -rate "$rate" -seed "$seed" -csv)" >> "$OUT"
+            echo "$seed,$(bench/bin/quanta-sim -split -policy "$policy" -rate "$rate" -seed "$seed" -csv)" >> "$OUT"
         done
     done
     echo "rate $rate done" >&2

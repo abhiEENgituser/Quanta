@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -12,14 +13,22 @@ import (
 
 // The real fitted params: these tests check properties that must hold for any
 // sane calibration, not exact numbers that change with every recalibration.
+// QUANTA_PARAMS points them at another file (a fresh calibration, before it
+// replaces the committed one).
 func baseConfig(t *testing.T) simConfig {
 	t.Helper()
-	p, err := costmodel.Load("../../internal/engine/costmodel/params.json")
+	path := os.Getenv("QUANTA_PARAMS")
+	if path == "" {
+		path = "../../internal/engine/costmodel/params.json"
+	}
+	p, err := costmodel.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Split by default: Phase 3's claims were measured on a split cache (the
+	// shim without -U), so that is what these tests hold the sim to.
 	return simConfig{
-		Params: p, Policy: sched.Continuous, Slots: 4, Ctx: 2048, BlockSize: 16, Verify: true, Rate: 0.2,
+		Params: p, Policy: sched.Continuous, Slots: 4, Ctx: 2048, BlockSize: 16, Split: true, Verify: true, Rate: 0.2,
 		Requests: 1000, PromptTokens: 128, OutMin: 16, OutMax: 256,
 		Warmup: 60 * time.Second, Seed: 1,
 	}
@@ -55,6 +64,20 @@ func TestLowLoadIsJustTheCostModel(t *testing.T) {
 	want := cfg.Params.Prefill.At(128) + cfg.Params.Step.At(128)
 	if diff := math.Abs(float64(r.TTFT.P50-want)) / float64(want); diff > 0.02 {
 		t.Errorf("ttft p50 = %v, want prefill+step = %v (off by %.1f%%)", r.TTFT.P50, want, diff*100)
+	}
+
+	// The same readback through the unified planes: alone in the pool, a
+	// request's prefill places 128 cells and its first step 129.
+	cfg.Split = false
+	if cfg.Params.Unified == nil {
+		t.Fatal("params carry no unified block (run make calibrate)")
+	}
+	if r, err = simulate(cfg); err != nil {
+		t.Fatal(err)
+	}
+	want = cfg.Params.Unified.PrefillAt(128, 0, 128) + cfg.Params.Unified.StepAt(1, 128, 129)
+	if diff := math.Abs(float64(r.TTFT.P50-want)) / float64(want); diff > 0.02 {
+		t.Errorf("unified ttft p50 = %v, want prefill+step = %v (off by %.1f%%)", r.TTFT.P50, want, diff*100)
 	}
 }
 
@@ -100,13 +123,11 @@ func TestRejectsWorkloadThatCannotFitASlot(t *testing.T) {
 func TestUnifiedPoolFitsMoreThanSplitSlots(t *testing.T) {
 	cfg := baseConfig(t)
 	cfg.Rate, cfg.Requests = 0.6, 600 // well past 4-slot capacity: the queue is never empty
-	split := cfg
-	split.Split = true
-	sp, err := simulate(split)
+	sp, err := simulate(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Slots = 8 // unified: the pool, not the slot count, is the limit
+	cfg.Slots, cfg.Split = 8, false // unified: the pool, not the slot count, is the limit
 	un, err := simulate(cfg)
 	if err != nil {
 		t.Fatal(err)

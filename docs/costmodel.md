@@ -116,6 +116,156 @@ identified on this hardware at these lengths**. The effect itself is real
 passes with either coefficient because the intercepts dominate; treat
 absolute step predictions at extreme contexts with corresponding suspicion.
 
+## The unified model (Phase 4): what a shared pool really costs
+
+Everything above was measured on a **split** cache: each sequence attends over
+its own partition. A **unified** cache (shim `-U`) is one shared pool, and
+llama.cpp runs every op's attention over
+
+```
+n_kv = max(256, pad256(highest occupied cell + 1))     (llama-kv-cache.cpp, get_n_kv)
+```
+
+cells of it. The first guess was that a sequence therefore pays for its
+neighbours' memory. **On this CPU it mostly does not.** Flash attention is on
+(`flash_attn = auto` resolves to enabled), and the CPU kernel skips every cell
+the mask hides (`ggml-cpu/ops.cpp`: `if (mv == -INFINITY) continue;`). A query
+computes against its own sequence's cells; the rest of the pool costs it only
+a scan of the mask. So the model has three parts, the same for both ops:
+
+```
+step    = base[B] + α·attended + β·B·n_kv
+prefill = a + b·n + α'·attended + β'·n·n_kv
+
+attended (step)    = Σ (ctx_i + 1)              each new token attends its context and itself
+attended (prefill) = n·start + n(n+1)/2         causal: token i attends start + i + 1 positions
+```
+
+- **base[B] is a table, not a line.** Step cost rises in pairs: B=3 costs about
+  what B=4 does, B=5 about what B=6 does (the "steps of two" artifact noted in
+  the batch curve, now unambiguous). A straight line through that staircase
+  misprices every batch size by ±10%, and a mis-shaped term drags the others
+  with it: fitted with a line in B, the n_kv coefficients came out with the
+  wrong story. If the staircase holds, **even batch sizes are nearly free
+  upgrades from the odd size below them** — a scheduling fact, not just a
+  modelling one.
+- **attended** is the real attention work, and it explains prefill's
+  curvature: a fresh prompt attends itself, n(n+1)/2 cells. A continuation
+  (chunked prefill, or the uncached suffix after a prefix-cache hit) pays
+  n·start more, and is calibrated directly.
+- **B·n_kv** is the mask scan, the only price of memory a sequence does not own.
+
+**How it is measured** (`quanta-calibrate -mode unified`, Phase C of
+`make calibrate`; run alone with `PHASES=unified`). Each term needs its own
+evidence, so there are three grids:
+
+- **Filler grid.** A filler sequence is prefilled to a chosen size and never
+  stepped: it raises n_kv without joining any batch, and without being attended
+  to. Own contexts stay short (32 tokens + a 48-step ramp). This pins base[B]
+  and β.
+- **Context grid.** No filler; B ∈ {2, 4, 6} with own contexts of 128 and 256
+  tokens. This pins α.
+- **Prefill probes.** Fresh prompts of 16–256 tokens beside fillers of
+  0–1536 cells, and the same lengths as continuations of the filler itself
+  (start = fill).
+
+Without the filler the terms could not be told apart; `FitLinear` refuses
+collinear terms instead of inventing coefficients, and a unit test proves the
+grid shape identifies every coefficient. Per-bucket medians, seeded shuffles,
+thermal warmup and MHz sampling as for the lines; the report prints residuals
+by (B, n_kv), by (B, own context), and for fresh and continued prefills. A row
+or column all of one sign means a missing term, whatever R² says.
+
+**What the synthetic backend charges** (`synthetic.NewUnified`): the model at
+each op's own contexts, with n_kv from the cells *counted* across all
+sequences. Two simplifications, both named in the code: holes (real n_kv
+follows the highest occupied cell; the mask scan is the only term they could
+move, and it is small) and prefix sharing (a forked sequence is counted as
+owning its prefix; step 6).
+
+**Validated under churn, against a control** (`quanta-validate -mode churn`,
+Phase 2 of `make validate`). The real scheduler drives a unified shim with 8
+sequences of random prompt and output lengths finishing in any order. A
+*shadow* backend sends every op to the engine and replays it on a synthetic
+twin with its own virtual clock: the twin sees the exact call sequence, so its
+state moves in lockstep (cross-checked through PosRange every tick), and the
+virtual time each op advances is exactly what the simulator would charge.
+
+The first run failed at −14%, and taught the method its missing piece: prefill
+came out 10% slow too, at lengths where the fit was within 1% — the machine,
+not the model (the laptop had just been plugged in and was charging). So the
+churn is now bracketed by a **control**: shapes the calibration measured, run
+on the idle engine just before and after. The verdict is on churn *net of*
+the control (does the model's shape hold?), and a control off by more than 5%
+is reported as the machine being out of its calibrated state.
+
+**First fit of this design** (B = 1..8, pool 2048, 3 sweeps):
+
+```
+step base[B] (ms):  1: 25.5   2: 32.1   3: 52.6   4: 53.6   5: 73.2   6: 76.3   7: 99.2   8: 97.4
+step:     +2.81 us per attended cell, +0.47 us per B·n_kv            R² = 0.973  (94 buckets)
+prefill:  52.5 ms + 6.92 ms·n + 1.22 us·attended + 1.00 us·n·n_kv     R² = 0.994  (28 buckets)
+```
+
+- **The staircase, a third time:** B=3 ≈ B=4, B=5 ≈ B=6, B=7 ≈ B=8.
+- **The step model has no pattern left.** Residuals by (B, own context) are
+  all within ±3%. By (B, n_kv), they are within ±8%, apart from two thin
+  edge buckets.
+- **What the shared pool costs a step:** the mask scan, 0.47 µs per query per
+  cell. At B=8 over the full pool (2048 cells) that is 7.7 ms, about 8% of the
+  step.
+- **What a sequence's own context costs:** 2.8 µs per cell. At B=6 with 256
+  tokens each that is 4.3 ms.
+- **Prefill is the weaker fit, with known structure:**
+  - 16-token prompts are overpriced by 15–27%.
+  - Continuations from a 1536-token start are underpriced by 12–17% for
+    n ≤ 128.
+  - Fresh 16-token prompts cost the same with 0 or 1536 cells beside them, so
+    the n·n_kv coefficient is probably absorbing drift, not a real mask cost.
+  - Each prefill bucket has one sample per sweep. The machine's clock fell
+    from 2425 to 1951 MHz during recording (battery charging; the calibrator
+    warned), so drift lands straight in those medians.
+  - Step 6 (prefix cache) makes continuations the main prefill shape, and
+    recalibrates them with repeats and a settled machine.
+
+**Churn validation** (8 slots, 4 minutes, 75 requests; control before and
+after):
+
+| | churn total | control before / after | churn net of control |
+|---|---|---|---|
+| prefill | −1.8% | −3.6% / −3.8% | +1.9% |
+| step | −3.0% | +2.0% / +0.7% | −4.2% |
+
+**PASSED.** Step errors by n_kv bucket are flat (−1.8% to −3.9% from 1024 to
+1792 cells), so the holes that churn leaves in the pool do not show up in
+the measurements. By batch size the errors stay within −5.0% to +1.1%.
+
+**What it changes for step 3's result.** Rerun with each cache shape priced
+by its own model: rate 0.6 req/s, 128-token prompts, 16–256 output tokens.
+
+| | in flight | tokens/s | ITL p50 |
+|---|---|---|---|
+| split, 4 slots | 3.99 | 43.1 | 60 ms |
+| unified, 8 slots | 6.31 | 42.9 | 85 ms |
+
+The unified pool holds 58% more requests at once, and **gains no throughput**.
+This workload is prefill-bound: at about 1 s per prompt, prefill is most of
+the engine's time. On this CPU a bigger batch is also only slightly cheaper
+per token: about 12.2 ms per sequence at B=8 against 13.4 ms at B=4, because
+the batch curve is steep. More memory buys concurrency. Throughput needs
+cheaper prefill (the prefix cache, step 6) or a workload that spends more of
+its time in decode. The split and unified rows also come from two
+calibration sessions, so differences of a few percent between them are
+noise.
+
+The simulator prices unified runs with this model and split runs (`-split`)
+with the lines. Phase 3's sweep and spot check model a split cache, because
+that is what their real runs used, so they pass `-split` and stay
+byte-identical. Comparing split against unified in the simulator compares two
+calibrations; unless both were fitted in the same session, the comparison
+carries the drift between them (B=1 at ctx 64 is the same computation in both
+modes, yet the two models differed by 7% across two sessions).
+
 ## Validation: held-out lengths, hard threshold
 
 `make validate` measures the real engine at prompt lengths **24/96/192/384 —
@@ -148,15 +298,17 @@ Two properties of the error worth knowing when reading simulated results:
 
 ## Where the model's claims end
 
-Valid: single-sequence prefill and decode, prompt lengths ~16–512, context
+Valid (split lines): single-sequence prefill and decode, prompt lengths ~16–512, context
 to ~544, hot steady state, `-t 3` pinned config, this machine, this model
 file. Outside that, it is guessing:
 
-- **Batch size**: `synthetic.Step` refuses more than one sequence rather than
-  guess — the batch cost curve is Phase 3's calibration, and it is the very
-  quantity batching policies will be judged on.
-- **Chunked prefill** is priced as an independent prefill of the chunk;
-  attention back into existing cache is not modelled. Revisit in Phase 3.
+- **Batch size**: split batches are priced from the batch curve (B = 1..6
+  measured; the sim warns beyond), unified ones from the unified model (B = 1..8).
+  Without the matching curve or block, the synthetic backend refuses to price
+  them rather than guess.
+- **Chunked prefill** (split) is priced as an independent prefill of the
+  chunk; attention back into the existing cache is not modelled. Unified
+  pricing does see it, through n_kv.
 - **Tokenize** is not cost-modelled (microseconds against 25 ms steps); token
   counts are approximated one-per-word, exact for the canonical test prompts.
 - **Extrapolation** past ~550 context is unvalidated; the superlinearity that

@@ -158,7 +158,7 @@ for rate in $RATES; do
     n=$(requests_for "$rate")
     for policy in static continuous; do
         for s in $(seq 1 "$SIM_SEEDS"); do
-            echo "$s,$(bench/bin/quanta-sim -policy "$policy" -rate "$rate" -seed "$s" \
+            echo "$s,$(bench/bin/quanta-sim -split -policy "$policy" -rate "$rate" -seed "$s" \
                 -requests "$n" -warmup "${WARM_S}s" -slots "$SLOTS" -ctx "$CTX" \
                 -prompt-tokens "$pt" -out-min "$OUT_MIN" -out-max "$OUT_MAX" -csv)" >> "$OUT/sim.csv"
         done

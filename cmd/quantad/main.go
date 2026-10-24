@@ -92,7 +92,11 @@ func main() {
 		if err != nil {
 			log.Fatalf("quantad: %v (run make calibrate)", err)
 		}
-		be = synthetic.New(clock.Real{}, p)
+		// The mock serves with unified semantics (SeqCap = the whole pool), so
+		// it must charge unified prices.
+		if be, err = synthetic.NewUnified(clock.Real{}, p); err != nil {
+			log.Fatalf("quantad: %v", err)
+		}
 		log.Printf("quantad: MOCK engine — calibrated sleep(), no model loaded (fitted %s)", p.Meta.FittedAt)
 	default:
 		log.Fatalf("quantad: unknown -engine %q", *engineKind)

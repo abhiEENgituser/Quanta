@@ -21,12 +21,62 @@
     "max_abs_residual_us": 5168.761904761908
   },
   "batch_ref_ctx": 128,
+  "unified": {
+    "step": {
+      "terms": [
+        "B=2",
+        "B=3",
+        "B=4",
+        "B=5",
+        "B=6",
+        "B=7",
+        "B=8",
+        "attended",
+        "B*n_kv"
+      ],
+      "intercept_us": 25479.142844433587,
+      "coef_us": [
+        6656.044150376199,
+        27109.607726588118,
+        28153.531688141175,
+        47766.569577522496,
+        50795.393759008395,
+        73675.55300441461,
+        71944.71952387856,
+        2.8101274119874224,
+        0.4701266011985497
+      ],
+      "r2": 0.9731010645137507,
+      "n_points": 94,
+      "max_abs_residual_us": 27556.891948470977
+    },
+    "prefill": {
+      "terms": [
+        "n",
+        "attended",
+        "n*n_kv"
+      ],
+      "intercept_us": 52521.99289044563,
+      "coef_us": [
+        6917.060201994228,
+        1.2211670751092636,
+        0.9970022379465581
+      ],
+      "r2": 0.9938247585195183,
+      "n_points": 28,
+      "max_abs_residual_us": 172110.74424787913
+    },
+    "batch_max": 8,
+    "pool_cells": 2048,
+    "mhz_mean": 2187.7865314385735,
+    "mhz_min": 1449.92725
+  },
   "meta": {
     "fitted_at": "2026-09-01T13:14:28+05:30",
     "source": "quanta-calibrate v2: lengths=16,32,64,128,256,512, steps=24, sweeps=3, thermal-warmup=1m0s, shuffled order, per-x medians",
     "engine_args": "-t 3, engine cores 0-2, calibrator core 3, governor performance",
     "mhz_mean": 2153.119583333334,
     "mhz_min": 1449.802875,
-    "notes": " | batch sweep: B=1..6 at ctx=128, 3 sweeps, 2026-09-01T13:16:45+05:30"
+    "notes": " | batch sweep: B=1..6 at ctx=128, 3 sweeps, 2026-09-01T13:16:45+05:30 | unified: B=1..8, step fills=[0 448 896 1344], ramp 32+48, prefill n=[16 64 128 256] fills=[0 512 1024 1536], 3 sweeps, 2026-10-24T13:27:14+05:30 | unified: B=1..8, filler grid fills=[0 448 896 1344] ramp 32+48, context grid B=[2 4 6] ctx=[128 256], prefill n=[16 64 128 256] fills=[0 512 1024 1536], 3 sweeps, 2026-10-24T14:36:05+05:30 | unified WARNING: MHz declined during recording (2425 -\u003e 1951) — thermal not settled"
   }
 }

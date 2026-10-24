@@ -40,7 +40,7 @@ import (
 func main() {
 	var (
 		socket  = flag.String("socket", "/tmp/quanta.sock", "shim unix socket")
-		mode    = flag.String("mode", "lines", "lines: prefill/step vs length | batch: step vs batch size")
+		mode    = flag.String("mode", "lines", "lines: prefill/step vs length | batch: step vs batch size | unified: shared-pool planes (shim -U)")
 		lengths = flag.String("lengths", "16,32,64,128,256,512", "prompt token lengths (mode=lines)")
 		steps   = flag.Int("steps", 24, "decode steps measured per length")
 		sweeps  = flag.Int("sweeps", 3, "recorded sweeps (after thermal warmup)")
@@ -50,22 +50,32 @@ func main() {
 
 		batchMax    = flag.Int("batch-max", 6, "largest batch size (mode=batch; shim needs -q >= this)")
 		batchPrompt = flag.Int("batch-prompt", 128, "prompt tokens per sequence (mode=batch)")
+
+		stepFills    = flag.String("step-fills", "0,448,896,1344", "filler cells held during step ramps (mode=unified)")
+		rampPrompt   = flag.Int("ramp-prompt", 32, "prompt tokens per sequence in the filler grid (mode=unified)")
+		ctxBatches   = flag.String("ctx-batches", "2,4,6", "context grid batch sizes (mode=unified)")
+		ctxPrompts   = flag.String("ctx-prompts", "128,256", "context grid own-context lengths (mode=unified)")
+		rampSteps    = flag.Int("ramp-steps", 48, "decode steps per ramp (mode=unified)")
+		prefillNs    = flag.String("prefill-lengths", "16,64,128,256", "probe prompt lengths (mode=unified)")
+		prefillFills = flag.String("prefill-fills", "0,512,1024,1536", "filler cells held during prefill probes (mode=unified)")
 	)
 	flag.Parse()
 
-	if *mode == "batch" {
+	switch *mode {
+	case "batch":
 		runBatchMode(*socket, *out, *batchMax, *batchPrompt, *steps, *sweeps, *warmFor)
+		return
+	case "unified":
+		runUnifiedMode(*socket, *out, unifiedOpts{
+			batchMax: *batchMax, stepFills: parseInts(*stepFills, 0), rampPrompt: *rampPrompt, rampSteps: *rampSteps,
+			ctxBatches: parseInts(*ctxBatches, 1), ctxPrompts: parseInts(*ctxPrompts, 1),
+			prefillNs: parseInts(*prefillNs, 1), prefillFills: parseInts(*prefillFills, 0),
+			sweeps: *sweeps, warmFor: *warmFor,
+		})
 		return
 	}
 
-	var lens []int
-	for _, s := range strings.Split(*lengths, ",") {
-		n, err := strconv.Atoi(strings.TrimSpace(s))
-		if err != nil || n < 1 {
-			log.Fatalf("bad length %q", s)
-		}
-		lens = append(lens, n)
-	}
+	lens := parseInts(*lengths, 1)
 
 	be, err := shim.Dial(*socket)
 	if err != nil {
@@ -222,6 +232,19 @@ func main() {
 	if step.R2 < 0.80 {
 		fmt.Fprintf(os.Stderr, "WARNING: step R²=%.4f — slope may not be trustworthy\n", step.R2)
 	}
+}
+
+// parseInts reads a comma-separated list, every value >= min.
+func parseInts(list string, min int) []int {
+	var out []int
+	for _, s := range strings.Split(list, ",") {
+		n, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || n < min {
+			log.Fatalf("bad list value %q in %q", s, list)
+		}
+		out = append(out, n)
+	}
+	return out
 }
 
 func medianPoints(m map[int][]float64) (xs, ys []float64) {
