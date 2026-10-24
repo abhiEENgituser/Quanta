@@ -45,6 +45,7 @@ type Manager struct {
 	total  int       // blocks in the pool
 	free   []BlockID // LIFO stack: Release pushes, Reserve pops
 	tables map[engine.SeqID]*table
+	seen   []int // Check's scratch space
 }
 
 // New builds a pool of `blocks` blocks of `size` tokens each. The pool should
@@ -180,19 +181,32 @@ func (m *Manager) Stats() Stats {
 //  1. every block is in exactly one place: the free list or one table
 //  2. each table holds exactly ceil(tokens/size) blocks, so slack < size
 func (m *Manager) Check() error {
-	where := make([]int, m.total) // 0 = unseen, else 1 + number of places
-	mark := func(b BlockID, owner string) error {
+	// Reused across calls; names are formatted only on failure. Check runs
+	// every tick in the simulator, so allocating per block would dominate it.
+	if len(m.seen) != m.total {
+		m.seen = make([]int, m.total)
+	}
+	where := m.seen // number of places each block was found
+	clear(where)
+	const freeList = engine.SeqID(-1)
+	owner := func(seq engine.SeqID) string {
+		if seq == freeList {
+			return "free list"
+		}
+		return fmt.Sprintf("seq %d", seq)
+	}
+	mark := func(b BlockID, seq engine.SeqID) error {
 		if b < 0 || int(b) >= m.total {
-			return fmt.Errorf("kv: %s holds out-of-range block %d", owner, b)
+			return fmt.Errorf("kv: %s holds out-of-range block %d", owner(seq), b)
 		}
 		if where[b]++; where[b] > 1 {
-			return fmt.Errorf("kv: block %d is in two places (second: %s)", b, owner)
+			return fmt.Errorf("kv: block %d is in two places (second: %s)", b, owner(seq))
 		}
 		return nil
 	}
 
 	for _, b := range m.free {
-		if err := mark(b, "free list"); err != nil {
+		if err := mark(b, freeList); err != nil {
 			return err
 		}
 	}
@@ -202,7 +216,7 @@ func (m *Manager) Check() error {
 				seq, len(t.blocks), t.tokens, m.blocksFor(t.tokens))
 		}
 		for _, b := range t.blocks {
-			if err := mark(b, fmt.Sprintf("seq %d", seq)); err != nil {
+			if err := mark(b, seq); err != nil {
 				return err
 			}
 		}

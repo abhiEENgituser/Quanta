@@ -33,7 +33,10 @@ type simConfig struct {
 	Params       costmodel.Params
 	Policy       sched.Policy
 	Slots        int
-	Ctx          int // engine n_ctx; each slot gets Ctx / Slots
+	Ctx          int  // engine n_ctx: the KV pool
+	BlockSize    int  // KV accounting block, tokens
+	Split        bool // model a split cache: each sequence capped at Ctx / Slots
+	Verify       bool // bookkeeping-drift check every tick (free on the synthetic backend)
 	Rate         float64
 	Requests     int
 	PromptTokens int
@@ -56,6 +59,13 @@ type simResult struct {
 	Prefill    metrics.Quantiles
 	ITL        metrics.Quantiles
 	E2E        metrics.Quantiles
+
+	// Time-weighted after the warmup. Reserved vs written is the price of the
+	// reservation scheme: a split cache's fixed partitions, or the block
+	// manager's per-request worst case — pool held for output not yet generated.
+	MeanActive  float64
+	ReservedPct float64 // % of pool tokens reserved
+	WrittenPct  float64 // % of pool tokens actually holding KV
 }
 
 type arrival struct {
@@ -69,7 +79,10 @@ func main() {
 		paramsPath = flag.String("params", "internal/engine/costmodel/params.json", "fitted cost model")
 		policy     = flag.String("policy", "continuous", "static | continuous")
 		slots      = flag.Int("slots", 4, "concurrent sequences (the shim's -q)")
-		ctx        = flag.Int("ctx", 2048, "engine n_ctx, split evenly across slots")
+		ctx        = flag.Int("ctx", 2048, "engine n_ctx: the KV pool, in tokens")
+		kvBlock    = flag.Int("kv-block", 16, "tokens per KV block")
+		split      = flag.Bool("split", false, "model a split cache (each sequence capped at ctx/slots) instead of unified")
+		verify     = flag.Bool("verify", true, "check KV bookkeeping against the backend every tick")
 		rate       = flag.Float64("rate", 0.5, "mean arrival rate, requests/second (Poisson)")
 		requests   = flag.Int("requests", 2000, "requests to simulate")
 		promptTok  = flag.Int("prompt-tokens", 128, "prompt length per request")
@@ -107,7 +120,7 @@ func main() {
 
 	wallStart := time.Now()
 	res, err := simulate(simConfig{
-		Params: p, Policy: pol, Slots: *slots, Ctx: *ctx, Rate: *rate,
+		Params: p, Policy: pol, Slots: *slots, Ctx: *ctx, BlockSize: *kvBlock, Split: *split, Verify: *verify, Rate: *rate,
 		Requests: *requests, PromptTokens: *promptTok, OutMin: *outMin, OutMax: *outMax,
 		Warmup: *warmup, Seed: *seed,
 	})
@@ -128,10 +141,19 @@ func main() {
 // Single goroutine, no wall clock — two calls with the same config return
 // identical results.
 func simulate(cfg simConfig) (simResult, error) {
-	slotCtx := cfg.Ctx / cfg.Slots
-	if cfg.PromptTokens+cfg.OutMax > slotCtx {
-		return simResult{}, fmt.Errorf("prompt %d + out-max %d exceeds slot capacity %d (ctx %d / %d slots)",
-			cfg.PromptTokens, cfg.OutMax, slotCtx, cfg.Ctx, cfg.Slots)
+	if cfg.Slots < 1 || cfg.BlockSize < 1 || cfg.Ctx < cfg.BlockSize {
+		return simResult{}, fmt.Errorf("need slots >= 1, kv-block >= 1, ctx >= kv-block")
+	}
+	scfg := sched.Config{
+		Slots: cfg.Slots, Policy: cfg.Policy, Verify: cfg.Verify,
+		BlockSize: cfg.BlockSize, Blocks: cfg.Ctx / cfg.BlockSize, SeqCap: cfg.Ctx,
+	}
+	if cfg.Split {
+		scfg.SeqCap = cfg.Ctx / cfg.Slots // what llama.cpp gives each sequence of a split cache
+	}
+	if cfg.PromptTokens+cfg.OutMax > scfg.Capacity() {
+		return simResult{}, fmt.Errorf("prompt %d + out-max %d exceeds KV capacity %d per request",
+			cfg.PromptTokens, cfg.OutMax, scfg.Capacity())
 	}
 	if cfg.OutMin < 1 || cfg.OutMin > cfg.OutMax {
 		return simResult{}, fmt.Errorf("need 1 <= out-min <= out-max, got %d..%d", cfg.OutMin, cfg.OutMax)
@@ -140,10 +162,11 @@ func simulate(cfg simConfig) (simResult, error) {
 	vclk := clock.NewVirtual(time.Unix(0, 0))
 	start := vclk.Now()
 	be := synthetic.New(vclk, cfg.Params)
-	s, err := sched.New(be, vclk, sched.Config{Slots: cfg.Slots, Policy: cfg.Policy, SlotCtx: slotCtx})
+	s, err := sched.New(be, vclk, scfg)
 	if err != nil {
 		return simResult{}, err
 	}
+	poolTokens := float64(scfg.Blocks * scfg.BlockSize)
 
 	// 1. The whole workload, fixed up front: open loop. Nothing the server does
 	//    can move an arrival — that is what makes queueing visible at all.
@@ -178,12 +201,22 @@ func simulate(cfg simConfig) (simResult, error) {
 		return s.Submit(r)
 	}
 
+	// Memory occupancy after the warmup, like the histograms: the scheduler
+	// integrates it exactly; the sim only snapshots where the window starts
+	// (the first tick boundary at or past the warmup) and ends.
+	measureFrom := start.Add(cfg.Warmup)
+	var base sched.Occupancy
+	based := false
+
 	// 2. The event loop. Arrivals are only handed over BETWEEN ticks — exactly
 	//    as quantad's driver will do it — so a long tick delays admission here
 	//    just as it will in real serving.
 	next := 0
 	for {
 		now := vclk.Now()
+		if !based && !now.Before(measureFrom) {
+			base, based = s.Occupancy(), true
+		}
 		for next < len(arrivals) && !arrivals[next].at.After(now) {
 			if err := submit(arrivals[next]); err != nil {
 				return simResult{}, err
@@ -220,6 +253,17 @@ func simulate(cfg simConfig) (simResult, error) {
 	if window := lastDone.Sub(firstRecorded); window > 0 {
 		res.Throughput = float64(tokens) / window.Seconds()
 	}
+	if occ := s.Occupancy().Sub(base); based && occ.Seconds > 0 {
+		res.MeanActive = occ.Active / occ.Seconds
+		reserved := occ.Reserved
+		if cfg.Split {
+			// A split cache reserves a whole partition per sequence, used or
+			// not — not the request's own worst case the block manager holds.
+			reserved = occ.Active * float64(scfg.SeqCap)
+		}
+		res.ReservedPct = 100 * reserved / occ.Seconds / poolTokens
+		res.WrittenPct = 100 * occ.Written / occ.Seconds / poolTokens
+	}
 	return res, nil
 }
 
@@ -238,6 +282,8 @@ func report(r simResult, wall time.Duration) {
 	pr(" prefill", r.Prefill)
 	pr("itl", r.ITL)
 	pr("e2e", r.E2E)
+	fmt.Printf("memory: %.2f requests in flight on average; pool %.1f%% reserved, %.1f%% written\n",
+		r.MeanActive, r.ReservedPct, r.WrittenPct)
 	if r.E2E.Saturated > 0 {
 		fmt.Printf("SATURATED: %d requests exceeded the 60s histogram ceiling — offered load is past capacity,\n"+
 			"the queue grows without bound, and the tail numbers above are clamped, not measured.\n", r.E2E.Saturated)
@@ -248,12 +294,14 @@ func report(r simResult, wall time.Duration) {
 // nonzero value marks the row as overloaded: its tail columns read "60s"
 // because that is where the histogram stops, not where latency stopped.
 const csvHeaderLine = "policy,slots,rate,recorded,throughput_tps," +
-	"ttft_p50_ms,ttft_p99_ms,qwait_p50_ms,qwait_p99_ms,prefill_p99_ms,itl_p50_ms,itl_p99_ms,e2e_p99_ms,saturated"
+	"ttft_p50_ms,ttft_p99_ms,qwait_p50_ms,qwait_p99_ms,prefill_p99_ms,itl_p50_ms,itl_p99_ms,e2e_p99_ms,saturated," +
+	"mean_active,kv_reserved_pct,kv_written_pct"
 
 func csvRow(r simResult) string {
 	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-	return fmt.Sprintf("%s,%d,%.3f,%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d",
+	return fmt.Sprintf("%s,%d,%.3f,%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.1f,%.1f",
 		r.Policy, r.Slots, r.Rate, r.Recorded, r.Throughput,
 		ms(r.TTFT.P50), ms(r.TTFT.P99), ms(r.QueueWait.P50), ms(r.QueueWait.P99),
-		ms(r.Prefill.P99), ms(r.ITL.P50), ms(r.ITL.P99), ms(r.E2E.P99), r.E2E.Saturated)
+		ms(r.Prefill.P99), ms(r.ITL.P50), ms(r.ITL.P99), ms(r.E2E.P99), r.E2E.Saturated,
+		r.MeanActive, r.ReservedPct, r.WrittenPct)
 }

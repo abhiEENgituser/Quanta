@@ -19,7 +19,7 @@ func baseConfig(t *testing.T) simConfig {
 		t.Fatal(err)
 	}
 	return simConfig{
-		Params: p, Policy: sched.Continuous, Slots: 4, Ctx: 2048, Rate: 0.2,
+		Params: p, Policy: sched.Continuous, Slots: 4, Ctx: 2048, BlockSize: 16, Verify: true, Rate: 0.2,
 		Requests: 1000, PromptTokens: 128, OutMin: 16, OutMax: 256,
 		Warmup: 60 * time.Second, Seed: 1,
 	}
@@ -86,8 +86,46 @@ func TestContinuousTradesITLForTTFT(t *testing.T) {
 
 func TestRejectsWorkloadThatCannotFitASlot(t *testing.T) {
 	cfg := baseConfig(t)
-	cfg.Slots = 8 // 2048/8 = 256 < 128 + 256
+	cfg.Slots, cfg.Split = 8, true // split: 2048/8 = 256 per sequence < 128 + 256
 	if _, err := simulate(cfg); err == nil {
-		t.Fatal("want an error for prompt + out-max > slot capacity")
+		t.Fatal("want an error for prompt + out-max > split slot capacity")
 	}
+}
+
+// The step 3 claim. The same 2048-token pool and the same workload: a split
+// cache must carve it into 512-token slots (4 at most), while a unified pool
+// with per-request reservation fits as many as their actual worst cases allow.
+// Under heavy load that must show up as more requests in flight — and the
+// reservation is never fully written, which is the waste the next steps chase.
+func TestUnifiedPoolFitsMoreThanSplitSlots(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Rate, cfg.Requests = 0.6, 600 // well past 4-slot capacity: the queue is never empty
+	split := cfg
+	split.Split = true
+	sp, err := simulate(split)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Slots = 8 // unified: the pool, not the slot count, is the limit
+	un, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Overloaded: the queue is never empty, so a split cache's 4 slots are
+	// always full — a measured 4.0 is the check on the measurement itself.
+	if sp.MeanActive < 3.95 || sp.MeanActive > 4 || sp.ReservedPct < 98.5 {
+		t.Errorf("split at overload: %.2f in flight, %.1f%% reserved — want 4 slots, 100%% partitioned",
+			sp.MeanActive, sp.ReservedPct)
+	}
+	if un.MeanActive < 5 {
+		t.Errorf("mean in flight: split %.2f (cap 4), unified %.2f — want unified well above 4", sp.MeanActive, un.MeanActive)
+	}
+	if un.WrittenPct >= un.ReservedPct {
+		t.Errorf("written %.1f%% >= reserved %.1f%%: worst-case reservation should hold room never written",
+			un.WrittenPct, un.ReservedPct)
+	}
+	t.Logf("split: %.2f in flight, %.0f tok/s, pool %.0f%% reserved / %.0f%% written | "+
+		"unified: %.2f in flight, %.0f tok/s, pool %.0f%% reserved / %.0f%% written",
+		sp.MeanActive, sp.Throughput, sp.ReservedPct, sp.WrittenPct,
+		un.MeanActive, un.Throughput, un.ReservedPct, un.WrittenPct)
 }

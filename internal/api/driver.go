@@ -78,7 +78,7 @@ func (d *Driver) Run(ctx context.Context) {
 }
 
 // accept is the driver-side Submit. The handler already checked capacity, so
-// a rejection here is a wiring bug (handler and scheduler disagree on SlotCtx);
+// a rejection here is a wiring bug (handler and scheduler disagree on capacity);
 // fail the request visibly rather than leaving its handler waiting forever.
 func (d *Driver) accept(r *sched.Request) {
 	if err := d.s.Submit(r); err != nil {

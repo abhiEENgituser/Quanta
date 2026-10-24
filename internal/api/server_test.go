@@ -56,7 +56,10 @@ func (f *fakeBackend) Close() error                                 { return nil
 // so these tests exercise the real concurrency, under -race.
 func newServer(t *testing.T, be engine.Backend, slots int, cfg Config) (*Server, *metrics.Registry) {
 	t.Helper()
-	s, err := sched.New(be, clock.Real{}, sched.Config{Slots: slots, Policy: sched.Continuous, SlotCtx: cfg.SlotCtx})
+	// A pool of slots × SeqCap: these tests are about the per-request cap, so
+	// the pool must never be the tighter limit.
+	s, err := sched.New(be, clock.Real{}, sched.Config{Slots: slots, Policy: sched.Continuous,
+		BlockSize: 1, Blocks: slots * cfg.SeqCap, SeqCap: cfg.SeqCap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +126,7 @@ func TestSplitRuneAssembledAcrossTokens(t *testing.T) {
 		{0xE6, 0x9D},          // first 2 bytes of 東 — must NOT be emitted alone
 		{0xB1, ' ', 'o', 'k'}, // completes 東, then " ok"
 	}}
-	srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SlotCtx: 2048})
+	srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SeqCap: 2048})
 
 	res := generate(t, srv, `{"prompt":"hi"}`)
 	if res.text != "Tokyo: 東 ok" {
@@ -136,7 +139,7 @@ func TestSplitRuneAssembledAcrossTokens(t *testing.T) {
 
 func TestMetricsRecordedPerRequest(t *testing.T) {
 	be := &fakeBackend{pieces: [][]byte{[]byte("a"), []byte("b"), []byte("c")}}
-	srv, reg := newServer(t, be, 1, Config{MaxTokens: 64, SlotCtx: 2048})
+	srv, reg := newServer(t, be, 1, Config{MaxTokens: 64, SeqCap: 2048})
 
 	generate(t, srv, `{"prompt":"hi"}`)
 	snap := reg.Snapshot()
@@ -164,7 +167,7 @@ func TestOmittedMaxTokensFitsTheSlot(t *testing.T) {
 		[]byte("1"), []byte("2"), []byte("3"), []byte("4"),
 		[]byte("5"), []byte("6"), []byte("7"), []byte("8"),
 	}}
-	srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SlotCtx: 10})
+	srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SeqCap: 10})
 
 	res := generate(t, srv, `{"prompt":"hi"}`)
 	if res.code != 200 || res.finish != "length" || res.tokens != 5 {
@@ -183,7 +186,7 @@ func TestExplicitMaxTokensRejected(t *testing.T) {
 	}
 	for name, body := range cases {
 		be := &fakeBackend{pieces: [][]byte{[]byte("x")}}
-		srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SlotCtx: 60})
+		srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SeqCap: 60})
 		res := generate(t, srv, body)
 
 		want := 400
@@ -228,7 +231,7 @@ func (b *batchSpy) Step(active []engine.SeqID) (engine.StepResult, error) {
 // Under Phase 1's mutex the second request would have waited for the first.
 func TestConcurrentRequestsShareABatch(t *testing.T) {
 	be := &batchSpy{Backend: synthetic.New(clock.Real{}, fastParams())}
-	srv, _ := newServer(t, be, 2, Config{MaxTokens: 64, SlotCtx: 128})
+	srv, _ := newServer(t, be, 2, Config{MaxTokens: 64, SeqCap: 128})
 
 	var wg sync.WaitGroup
 	results := make([]result, 2)
@@ -265,7 +268,7 @@ func (f *firstWrite) Write(b []byte) (int, error) {
 // a's cancellation is noticed by the driver.
 func TestDisconnectFreesSlot(t *testing.T) {
 	be := synthetic.New(clock.Real{}, fastParams())
-	srv, _ := newServer(t, be, 1, Config{MaxTokens: 5000, SlotCtx: 8192})
+	srv, _ := newServer(t, be, 1, Config{MaxTokens: 5000, SeqCap: 8192})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &firstWrite{ResponseRecorder: httptest.NewRecorder(), ch: make(chan struct{})}

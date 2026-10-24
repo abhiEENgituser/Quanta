@@ -25,22 +25,29 @@ func testParams() costmodel.Params {
 
 type env struct {
 	clk *clock.Virtual
+	be  *synthetic.Backend
 	s   *Scheduler
 	log []string
 }
 
+// newEnv: roomy memory by default (capacity tests set their own), and Verify
+// always on — every test here doubles as a bookkeeping-drift check.
 func newEnv(t *testing.T, cfg Config) *env {
 	t.Helper()
-	if cfg.SlotCtx == 0 {
-		cfg.SlotCtx = 1024 // roomy default; capacity tests set their own
+	if cfg.SeqCap == 0 {
+		cfg.SeqCap = 1024
 	}
+	if cfg.BlockSize == 0 {
+		cfg.BlockSize, cfg.Blocks = 4, 256
+	}
+	cfg.Verify = true
 	clk := clock.NewVirtual(time.Unix(0, 0))
 	be := synthetic.New(clk, testParams())
 	s, err := New(be, clk, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{clk: clk, s: s}
+	return &env{clk: clk, be: be, s: s}
 }
 
 // submit adds a request whose lifecycle events land in the env log with their
@@ -195,7 +202,7 @@ func TestCancellationFreesSlot(t *testing.T) {
 // the requests around it run exactly as if it had never been sent (same
 // timestamps as TestContinuousBatchesAndDrains). Exactly-full is allowed.
 func TestTooLongRejectedAtSubmit(t *testing.T) {
-	e := newEnv(t, Config{Slots: 2, Policy: Continuous, SlotCtx: 8})
+	e := newEnv(t, Config{Slots: 2, Policy: Continuous, SeqCap: 8})
 
 	e.submit("a", 4, 2)
 	big := &Request{ID: "big", Tokens: make([]int32, 6), MaxTokens: 3} // 9 > 8
@@ -211,10 +218,141 @@ func TestTooLongRejectedAtSubmit(t *testing.T) {
 	)
 }
 
-func TestSlotCtxRequired(t *testing.T) {
+func TestCapacityRequired(t *testing.T) {
 	be := synthetic.New(clock.NewVirtual(time.Unix(0, 0)), testParams())
-	if _, err := New(be, clock.NewVirtual(time.Unix(0, 0)), Config{Slots: 2}); err == nil {
-		t.Fatal("New with SlotCtx 0 succeeded; want error")
+	for name, cfg := range map[string]Config{
+		"no SeqCap": {Slots: 2, BlockSize: 4, Blocks: 8},
+		"no pool":   {Slots: 2, SeqCap: 64},
+	} {
+		if _, err := New(be, clock.NewVirtual(time.Unix(0, 0)), cfg); err == nil {
+			t.Errorf("%s: New succeeded; want error", name)
+		}
+	}
+}
+
+// The pool binds per request too: SeqCap is roomy, the pool holds 8 tokens.
+func TestTooLongForPool(t *testing.T) {
+	e := newEnv(t, Config{Slots: 2, Policy: Continuous, BlockSize: 4, Blocks: 2})
+	big := &Request{ID: "big", Tokens: make([]int32, 6), MaxTokens: 3} // 9 > 8
+	if err := e.s.Submit(big); !errors.Is(err, ErrTooLong) {
+		t.Fatalf("Submit(big) = %v, want ErrTooLong", err)
+	}
+	e.submit("a", 4, 4) // 8 == 8: exactly the whole pool fits
+	e.run(t, 10)
+	e.assertLog(t, "140ms a done(length)")
+}
+
+// Slots are free but memory is not: c waits for a and b to release their
+// blocks. Pool = 4 blocks of 4 tokens; each request reserves 4+4 = 2 blocks.
+//
+// t=0: admit a (prefill ->100), b (->200); c does not fit. Four batched steps
+// at 20ms -> a and b done at 280. c admitted: prefill ->380, 4 solo steps ->420.
+func TestAdmissionWaitsForMemory(t *testing.T) {
+	e := newEnv(t, Config{Slots: 4, Policy: Continuous, BlockSize: 4, Blocks: 4})
+	e.submit("a", 4, 4)
+	e.submit("b", 4, 4)
+	e.submit("c", 4, 4)
+
+	if _, err := e.s.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if e.s.ActiveCount() != 2 || e.s.QueueDepth() != 1 || e.s.KVStats().Free != 0 {
+		t.Fatalf("after tick 1: active=%d queue=%d free blocks=%d, want 2/1/0 (memory-bound, not slot-bound)",
+			e.s.ActiveCount(), e.s.QueueDepth(), e.s.KVStats().Free)
+	}
+	e.run(t, 20)
+	e.assertLog(t,
+		"280ms a done(length)",
+		"280ms b done(length)",
+		"420ms c done(length)",
+	)
+}
+
+// FCFS: b does not fit, so c — which would fit in what is left — waits behind
+// it. Pool = 4 blocks of 4: a takes 3, b needs 2, c needs 1.
+func TestHeadOfLineIsFirstComeFirstServed(t *testing.T) {
+	e := newEnv(t, Config{Slots: 4, Policy: Continuous, BlockSize: 4, Blocks: 4})
+	e.submit("a", 4, 8) // 12 tokens: 3 blocks
+	e.submit("b", 4, 4) // 8 tokens: 2 blocks
+	e.submit("c", 2, 2) // 4 tokens: 1 block — fits the free one, must not jump b
+
+	if _, err := e.s.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if e.s.ActiveCount() != 1 || e.s.QueueDepth() != 2 {
+		t.Fatalf("after tick 1: active=%d queue=%d, want 1/2 (c must not overtake b)",
+			e.s.ActiveCount(), e.s.QueueDepth())
+	}
+	e.run(t, 50)
+	if len(e.log) != 3 || !strings.Contains(e.log[0], "a done") {
+		t.Fatalf("want a, then b and c: %v", e.log)
+	}
+}
+
+// Occupancy is an exact integral. One request, 4 prompt + 2 max → 6 tokens
+// reserved for its whole life:
+//
+//	  0–100ms prefill  reserved 6, written 0   (nothing written until it ends)
+//	100–110ms step 1   reserved 6, written 4
+//	110–120ms step 2   reserved 6, written 5   → finished, released at 120
+//	120–200ms idle     nothing held
+func TestOccupancyIsExact(t *testing.T) {
+	e := newEnv(t, Config{Slots: 2, Policy: Continuous})
+	e.submit("a", 4, 2)
+	e.run(t, 10)
+	e.clk.Sleep(80 * time.Millisecond)
+
+	got := e.s.Occupancy()
+	want := Occupancy{Seconds: 0.2, Active: 0.12, Reserved: 6 * 0.12, Written: 4*0.01 + 5*0.01}
+	near := func(a, b float64) bool { return a-b < 1e-9 && b-a < 1e-9 }
+	if !near(got.Seconds, want.Seconds) || !near(got.Active, want.Active) ||
+		!near(got.Reserved, want.Reserved) || !near(got.Written, want.Written) {
+		t.Fatalf("occupancy = %+v, want %+v", got, want)
+	}
+
+	// A window is the difference of two snapshots.
+	before := e.s.Occupancy()
+	e.clk.Sleep(50 * time.Millisecond)
+	if w := e.s.Occupancy().Sub(before); !near(w.Seconds, 0.05) || w.Active != 0 {
+		t.Fatalf("idle window = %+v, want 50ms holding nothing", w)
+	}
+}
+
+// Every block comes back: after a mixed workload the pool is whole again.
+func TestPoolBalancesAfterRun(t *testing.T) {
+	e := newEnv(t, Config{Slots: 3, Policy: Continuous, BlockSize: 4, Blocks: 12})
+	for i := 0; i < 10; i++ {
+		e.submit(fmt.Sprintf("r%d", i), 3+i%5, 1+i%7)
+	}
+	e.run(t, 200)
+	if st := e.s.KVStats(); st.Used != 0 || st.Free != 12 || st.Seqs != 0 {
+		t.Fatalf("pool after run: %+v, want all 12 blocks free", st)
+	}
+	if len(e.log) != 10 {
+		t.Fatalf("%d of 10 requests finished", len(e.log))
+	}
+}
+
+// Verify must catch the engine and the scheduler disagreeing — both ways it
+// can happen: an active sequence holding the wrong range, and a free sequence
+// holding anything at all.
+func TestVerifyCatchesDrift(t *testing.T) {
+	sabotage := map[string]func(e *env){
+		// one position the scheduler never asked for
+		"active seq grew": func(e *env) { _ = e.be.Prefill(0, []int32{1}, 5) },
+		// memory nobody owns: a free sequence id with cells in the engine
+		"free seq leaked": func(e *env) { _ = e.be.Prefill(3, []int32{1, 2}, 0) },
+	}
+	for name, f := range sabotage {
+		e := newEnv(t, Config{Slots: 4, Policy: Continuous})
+		e.submit("a", 4, 10)
+		if _, err := e.s.Tick(); err != nil { // prefill 4 + one step: engine holds [0,4]
+			t.Fatalf("%s: healthy tick failed: %v", name, err)
+		}
+		f(e)
+		if _, err := e.s.Tick(); err == nil || !strings.Contains(err.Error(), "verify") {
+			t.Errorf("%s: want a verify error, got %v", name, err)
+		}
 	}
 }
 

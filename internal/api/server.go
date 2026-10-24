@@ -21,9 +21,10 @@ type Config struct {
 	// MaxTokens is the server's per-request generation cap, and the default
 	// when the client does not say.
 	MaxTokens int
-	// SlotCtx is one slot's KV capacity (n_ctx / slots) — the same number the
-	// scheduler was built with. prompt + max_tokens must fit inside it.
-	SlotCtx int
+	// SeqCap is the most KV one request may hold — the scheduler's
+	// Config.Capacity(), the same number it rejects at. prompt + max_tokens
+	// must fit inside it.
+	SeqCap int
 }
 
 type Server struct {
@@ -106,9 +107,9 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 
 	// max_tokens: the KV a request reserves is prompt + max_tokens, so this
 	// number is an admission decision, not a formatting detail.
-	room := s.cfg.SlotCtx - len(toks)
+	room := s.cfg.SeqCap - len(toks)
 	if room < 1 {
-		http.Error(w, fmt.Sprintf("prompt (%d tokens) leaves no room in slot capacity (%d)", len(toks), s.cfg.SlotCtx),
+		http.Error(w, fmt.Sprintf("prompt (%d tokens) leaves no room in KV capacity (%d)", len(toks), s.cfg.SeqCap),
 			http.StatusBadRequest)
 		return
 	}
@@ -124,8 +125,8 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if maxTokens > room {
-		http.Error(w, fmt.Sprintf("prompt (%d tokens) + max_tokens (%d) exceeds slot capacity (%d)",
-			len(toks), maxTokens, s.cfg.SlotCtx), http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("prompt (%d tokens) + max_tokens (%d) exceeds KV capacity (%d)",
+			len(toks), maxTokens, s.cfg.SeqCap), http.StatusBadRequest)
 		return
 	}
 

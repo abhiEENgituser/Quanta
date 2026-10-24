@@ -8,11 +8,15 @@
 //
 // -slots 1 (the default) is the Phase 1 single-stream baseline: one sequence,
 // and with one slot static and continuous admit identically.
+//
+// KV accounting: -max-context tokens of pool, in -kv-block blocks. Against a
+// shim, its info op is the authority on the cache's real shape: split (each
+// sequence capped at n_ctx/-q) or unified (-U: one pool, any sequence may use
+// any of it). The scheduler handles both; only the per-request cap differs.
 package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -36,9 +40,11 @@ func main() {
 		paramsPath = flag.String("params", "internal/engine/costmodel/params.json", "cost model (engine=mock)")
 		listen     = flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
 		maxTokens  = flag.Int("max-tokens", 256, "per-request generation cap (and the default)")
-		maxContext = flag.Int("max-context", 2048, "engine n_ctx (the shim's -c), split evenly across slots")
+		maxContext = flag.Int("max-context", 2048, "KV pool in tokens — the shim's -c")
+		kvBlock    = flag.Int("kv-block", 16, "tokens per KV block (accounting granularity)")
 		slots      = flag.Int("slots", 1, "concurrent sequences — must equal the shim's -q")
 		policyName = flag.String("policy", "continuous", "admission policy: static | continuous")
+		verify     = flag.Bool("verify", false, "check KV bookkeeping against the engine every tick (one extra call per slot)")
 	)
 	flag.Parse()
 
@@ -51,10 +57,15 @@ func main() {
 	default:
 		log.Fatalf("quantad: unknown -policy %q", *policyName)
 	}
-	if *slots < 1 || *maxContext / *slots < 1 {
-		log.Fatalf("quantad: need -slots >= 1 and -max-context >= -slots")
+	if *slots < 1 || *kvBlock < 1 || *maxContext < *kvBlock {
+		log.Fatalf("quantad: need -slots >= 1, -kv-block >= 1, -max-context >= -kv-block")
 	}
-	slotCtx := *maxContext / *slots // what llama.cpp gives each sequence
+	cfg := sched.Config{
+		Slots: *slots, Policy: policy, Verify: *verify,
+		BlockSize: *kvBlock, Blocks: *maxContext / *kvBlock, // a partial last block is not promised
+		SeqCap: *maxContext, // unified semantics; a split shim lowers it below
+	}
+	mode := "unified"
 
 	// The wiring point — and the ONLY difference between serving with a real
 	// model and serving with a calibrated sleep(). Everything downstream of
@@ -67,8 +78,13 @@ func main() {
 		if err != nil {
 			log.Fatalf("quantad: %v (is the shim running?)", err)
 		}
-		if err := checkSlots(c, *slots); err != nil {
+		info, err := checkEngine(c, *slots, *maxContext)
+		if err != nil {
 			log.Fatalf("quantad: %v", err)
+		}
+		cfg.SeqCap = info.NCtxSeq
+		if !info.Unified {
+			mode = "split"
 		}
 		be = c
 	case "mock":
@@ -83,7 +99,7 @@ func main() {
 	}
 	defer be.Close()
 
-	s, err := sched.New(be, clock.Real{}, sched.Config{Slots: *slots, Policy: policy, SlotCtx: slotCtx})
+	s, err := sched.New(be, clock.Real{}, cfg)
 	if err != nil {
 		log.Fatalf("quantad: %v", err)
 	}
@@ -91,30 +107,30 @@ func main() {
 	go drv.Run(context.Background())
 
 	reg := metrics.NewRegistry()
-	srv := api.New(be, drv, reg, time.Now, api.Config{MaxTokens: *maxTokens, SlotCtx: slotCtx})
+	srv := api.New(be, drv, reg, time.Now, api.Config{MaxTokens: *maxTokens, SeqCap: cfg.Capacity()})
 
-	log.Printf("quantad: engine=%s policy=%s slots=%d slot_ctx=%d, serving http://%s",
-		*engineKind, policy, *slots, slotCtx, *listen)
+	log.Printf("quantad: engine=%s policy=%s slots=%d kv=%s %dx%d seq_cap=%d verify=%v, serving http://%s",
+		*engineKind, policy, *slots, mode, cfg.Blocks, cfg.BlockSize, cfg.Capacity(), *verify, *listen)
 	log.Fatal(http.ListenAndServe(*listen, srv.Routes()))
 }
 
-// checkSlots makes -slots and the shim's -q agree EXACTLY, at startup. Too many
-// slots: seq ids the shim refuses, every admission into them fails. Too few:
-// quantad computes SlotCtx from the wrong divisor, admits requests the shim's
-// smaller per-seq share cannot hold, and they fail mid-generation — taking the
-// whole batch with them. The shim refuses out-of-range seqs, so probing the
-// last valid id and the first invalid one pins the count down.
-func checkSlots(c *shim.Client, slots int) error {
-	if _, err := c.Evict(engine.SeqID(slots-1), 0, -1); err != nil {
-		return fmt.Errorf("shim rejects seq %d: start it with -q %d to match -slots (%w)", slots-1, slots, err)
+// checkEngine makes quantad's view of the engine match the engine, at startup.
+// -slots must equal the shim's -q EXACTLY: too many, and admissions into seq
+// ids the shim refuses all fail; too few, and in a split cache the per-seq cap
+// comes from the wrong divisor, so requests the shim cannot hold fail
+// mid-generation, taking the whole batch with them. And the pool quantad
+// accounts for must exist: promising memory llama.cpp does not have turns
+// every admission decision into a guess.
+func checkEngine(c *shim.Client, slots, pool int) (shim.Info, error) {
+	info, err := c.Info()
+	if err != nil {
+		return info, fmt.Errorf("shim info: %w (shim older than Phase 4? rebuild it)", err)
 	}
-	_, err := c.Evict(engine.SeqID(slots), 0, -1)
-	var op *shim.OpError
-	if err == nil {
-		return fmt.Errorf("shim accepts seq %d: it has more than -slots %d sequences; match its -q", slots, slots)
+	if info.NSeqMax != slots {
+		return info, fmt.Errorf("shim has %d sequences, -slots is %d: start it with -q %d", info.NSeqMax, slots, slots)
 	}
-	if !errors.As(err, &op) {
-		return err // transport failure, not an answer
+	if info.NCtx < pool {
+		return info, fmt.Errorf("shim n_ctx %d < -max-context %d: start it with -c %d", info.NCtx, pool, pool)
 	}
-	return nil
+	return info, nil
 }
