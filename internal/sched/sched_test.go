@@ -508,3 +508,203 @@ func TestSchedulerIsDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// Prefix-cache tests price prefill by length — 10ms + 1ms per token — or a hit
+// would save nothing visible. Steps stay flat: 10ms solo, 10 + 5·B batched.
+func newPrefixEnv(t *testing.T, cfg Config) *env {
+	t.Helper()
+	cfg.PrefixCache, cfg.Verify = true, true
+	if cfg.SeqCap == 0 {
+		cfg.SeqCap = 1024
+	}
+	if cfg.BlockSize == 0 {
+		cfg.BlockSize, cfg.Blocks = 4, 64
+	}
+	p := testParams()
+	p.Prefill = costmodel.Line{InterceptUS: 10_000, SlopeUS: 1_000, N: 6, R2: 1}
+	clk := clock.NewVirtual(time.Unix(0, 0))
+	be := synthetic.New(clk, p)
+	s, err := New(be, clk, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &env{clk: clk, be: be, s: s}
+}
+
+// A 10-token prompt whose first 8 tokens (2 blocks of 4) name its prefix group.
+func groupPrompt(group, own int32) []int32 {
+	p := make([]int32, 10)
+	for i := range 8 {
+		p[i] = group*100 + int32(i)
+	}
+	p[8], p[9] = own, own+1
+	return p
+}
+
+func (e *env) submitPrompt(t *testing.T, id string, prompt []int32, maxTokens int, with func(*Request)) {
+	t.Helper()
+	e.submitWith(id, len(prompt), maxTokens, func(r *Request) {
+		r.Tokens = prompt
+		if with != nil {
+			with(r)
+		}
+	})
+}
+
+// Two requests sharing an 8-token prefix, admitted in the same tick: b forks
+// a's two blocks the moment a has prefilled them, and prefills only its own
+// 2 tokens.
+//
+//	cache: prefill a (10 tok) 20ms ->20; b (2 tok at 8) 12ms ->32; 2 steps B=2 ->72
+//	none:  prefill a ->20; b (10 tok) 20ms ->40;                   2 steps     ->80
+func TestPrefixHitPrefillsOnlyTheSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		cache bool
+		done  string
+		pfx   Prefix
+	}{
+		{true, "72ms", Prefix{Lookups: 2, Hits: 1, PromptTokens: 20, HitTokens: 8}},
+		{false, "80ms", Prefix{}},
+	} {
+		e := newPrefixEnv(t, Config{Slots: 2, Policy: Continuous})
+		e.s.cfg.PrefixCache = tc.cache
+		ids := map[string][]int32{}
+		for i, id := range []string{"a", "b"} {
+			e.submitPrompt(t, id, groupPrompt(1, int32(50+10*i)), 2,
+				func(r *Request) { r.OnToken = func(tok engine.Token) { ids[id] = append(ids[id], tok.ID) } })
+		}
+		if _, err := e.s.Tick(); err != nil {
+			t.Fatal(err)
+		}
+		if st := e.s.KVStats(); tc.cache && (st.Used != 4 || st.Shared != 2) {
+			// each reserves 12 tokens = 3 blocks; 2 of b's are a's
+			t.Errorf("cache: %+v — want 4 blocks used, 2 of them shared", st)
+		}
+		e.run(t, 10)
+		e.assertLog(t, tc.done+" a done(length)", tc.done+" b done(length)")
+		if got := e.s.Prefix(); got != tc.pfx {
+			t.Errorf("cache=%v: prefix %+v, want %+v", tc.cache, got, tc.pfx)
+		}
+		// A hit continues at the same positions a miss would: same token ids.
+		if fmt.Sprint(ids["b"]) != "[10 11]" {
+			t.Errorf("cache=%v: b emitted positions %v, want [10 11]", tc.cache, ids["b"])
+		}
+	}
+}
+
+// A holder keeps a finished request's prefix in the engine, so a request
+// arriving after the engine went idle still hits.
+//
+//	a: prefill 20ms, 1 step ->30, done: its 2 prompt blocks pass to holder seq 1
+//	b arrives at 100ms: fork from the holder, prefill 2 tokens ->112, step ->122
+//	without holders: nothing outlives a, so b prefills all 10 ->120, step ->130
+func TestHolderKeepsPrefixAcrossIdle(t *testing.T) {
+	for _, tc := range []struct {
+		holders int
+		want    string
+		hits    int
+	}{{1, "122ms b done(length)", 1}, {0, "130ms b done(length)", 0}} {
+		e := newPrefixEnv(t, Config{Slots: 1, Policy: Continuous, Holders: tc.holders})
+		e.submitPrompt(t, "a", groupPrompt(1, 50), 1, nil)
+		e.run(t, 10)
+		if st := e.s.KVStats(); st.Used != 2*tc.holders {
+			t.Fatalf("holders=%d, idle: %d blocks held, want %d", tc.holders, st.Used, 2*tc.holders)
+		}
+		e.clk.Sleep(70 * time.Millisecond)
+		e.submitPrompt(t, "b", groupPrompt(1, 60), 1, nil)
+		e.run(t, 10)
+		e.assertLog(t, "30ms a done(length)", tc.want)
+		if p := e.s.Prefix(); p.Hits != tc.hits || p.Retained != tc.holders {
+			t.Errorf("holders=%d: prefix %+v, want %d hits, %d retained", tc.holders, p, tc.hits, tc.holders)
+		}
+	}
+	// Holding a prefix is not running a request: occupancy counts no one.
+	e := newPrefixEnv(t, Config{Slots: 1, Policy: Continuous, Holders: 1})
+	e.submitPrompt(t, "a", groupPrompt(1, 50), 1, nil)
+	e.run(t, 10)
+	before := e.s.Occupancy()
+	e.clk.Sleep(time.Second)
+	if w := e.s.Occupancy().Sub(before); w.Active != 0 || w.Written != 8 {
+		t.Fatalf("idle second with a held prefix: %+v — want 0 active, 8 token-seconds written", w)
+	}
+}
+
+// One holder, two prefixes: the newer one wins the holder, and the older one
+// is no longer cached.
+func TestHoldersAreLeastRecentlyUsed(t *testing.T) {
+	e := newPrefixEnv(t, Config{Slots: 1, Policy: Continuous, Holders: 1})
+	e.submitPrompt(t, "x1", groupPrompt(1, 50), 1, nil)
+	e.run(t, 10)
+	e.submitPrompt(t, "y1", groupPrompt(2, 50), 1, nil) // retaining y evicts x
+	e.run(t, 10)
+	e.submitPrompt(t, "x2", groupPrompt(1, 60), 1, nil) // miss
+	e.run(t, 10)
+	e.submitPrompt(t, "x3", groupPrompt(1, 70), 1, nil) // hit: x2 left x in the holder
+	e.run(t, 10)
+	if p := e.s.Prefix(); p.Hits != 1 || p.Retained != 3 || p.Evicted != 2 {
+		t.Fatalf("prefix %+v — want 1 hit (x3), 3 retained (x1, y1, x2), 2 evicted (x1, y1)", p)
+	}
+}
+
+// A cached prefix is a guess about the future; a running request is work in
+// hand. Both places memory runs short evict holders first.
+//
+// Pool: 4 blocks of 4. x finishes; the holder keeps its 2 prompt blocks.
+//
+//	admission: z (10 tokens, on-demand needs 11 = 3 blocks) finds 2 free —
+//	           the holder goes, z gets in. Without that, z waits forever.
+//	growth:    w (3 tokens) fits beside the holder; at 9 tokens it needs a
+//	           third block — the holder goes, nobody is preempted.
+func TestHoldersGoBeforeRunningRequests(t *testing.T) {
+	for name, second := range map[string]struct {
+		prompt []int32
+		max    int
+	}{
+		"admission": {groupPrompt(2, 50), 1},
+		"growth":    {[]int32{7, 8, 9}, 10},
+	} {
+		e := newPrefixEnv(t, Config{Slots: 1, Policy: Continuous, Memory: OnDemand, Holders: 1, BlockSize: 4, Blocks: 4})
+		e.submitPrompt(t, "x", groupPrompt(1, 50), 1, nil)
+		e.run(t, 10)
+		e.submitPrompt(t, "z", second.prompt, second.max, nil)
+		e.run(t, 50)
+		if len(e.log) != 2 {
+			t.Fatalf("%s: %v — want both finished", name, e.log)
+		}
+		if p, pre := e.s.Prefix(), e.s.Preemption(); p.Evicted != 1 || pre.Preempted != 0 {
+			t.Errorf("%s: prefix %+v, preemption %+v — want the holder evicted, nobody preempted", name, p, pre)
+		}
+	}
+}
+
+// Under pressure, everything at once: three prefix groups, on-demand growth,
+// preemption, recompute, two holders, verify every tick. Everything finishes,
+// the cache is used, and the run is byte-for-byte repeatable.
+func TestPrefixCacheUnderPressure(t *testing.T) {
+	run := func() ([]string, Prefix, Preemption) {
+		e := newPrefixEnv(t, Config{Slots: 4, Policy: Continuous, Memory: OnDemand, Holders: 2, BlockSize: 4, Blocks: 12})
+		for i := range 40 {
+			e.submitPrompt(t, fmt.Sprintf("r%d", i), groupPrompt(int32(i%3), int32(1000+i)), 4+(i*7)%20, nil)
+		}
+		e.run(t, 5000)
+		for _, ev := range e.log {
+			if !strings.Contains(ev, "done(length)") {
+				t.Fatalf("a request ended other than by length: %s", ev)
+			}
+		}
+		// Only holders may still hold memory, and only their prefixes.
+		if st := e.s.KVStats(); st.Used > 2*2 || st.Seqs > 2 {
+			t.Fatalf("after the run: %+v — want at most two held prefixes", st)
+		}
+		return e.log, e.s.Prefix(), e.s.Preemption()
+	}
+	log1, p, pre := run()
+	log2, _, _ := run()
+	if len(log1) != 40 || fmt.Sprint(log1) != fmt.Sprint(log2) {
+		t.Fatalf("not all finished, or two runs differ:\n%v\n%v", log1, log2)
+	}
+	if p.Hits < 20 || pre.Preempted == 0 {
+		t.Fatalf("prefix %+v, preemption %+v — want most admissions hitting, and some preemption", p, pre)
+	}
+	t.Logf("prefix %+v | preemption %+v", p, pre)
+}

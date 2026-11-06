@@ -157,6 +157,14 @@ func TestCheckCatchesCorruption(t *testing.T) {
 		"leaked block":   func(m *Manager) { m.free = m.free[:len(m.free)-1] },
 		"too few blocks": func(m *Manager) { m.tables[0].tokens = 40 },
 		"out of range":   func(m *Manager) { m.tables[1].blocks[0] = 99 },
+		"refs too high":  func(m *Manager) { m.refs[m.tables[0].blocks[0]]++ },
+		"stale cache":    func(m *Manager) { m.cache[42] = m.free[0] },
+		// a "shared" block one table could still append to: not full in seq 1
+		"shared partial": func(m *Manager) {
+			m.tables[1].blocks[0] = m.tables[0].blocks[1]
+			m.refs[m.tables[0].blocks[1]]++
+			m.shared++
+		},
 	}
 	for name, f := range corrupt {
 		m := newManager(t, 16, 8)
@@ -229,4 +237,154 @@ func TestRandomOpsKeepInvariants(t *testing.T) {
 		t.Fatalf("weak coverage: grew=%d refused=%d released=%d", grew, refused, released)
 	}
 	t.Logf("grew=%d refused=%d released=%d", grew, refused, released)
+}
+
+// seq i's prompt: 10 tokens, so 2 full blocks of 4 and a partial third.
+func prompt(first ...int32) []int32 {
+	p := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	copy(p, first)
+	return p
+}
+
+// Sharing is counting once: two tables, one copy of the prefix.
+func TestShareCountsSharedBlocksOnce(t *testing.T) {
+	m := newManager(t, 4, 8)
+	if err := m.Reserve(0, 10); err != nil { // 3 blocks
+		t.Fatal(err)
+	}
+	if err := m.Share(1, 0, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Reserve(1, 11); err != nil { // its own third block
+		t.Fatal(err)
+	}
+	if err := m.Check(); err != nil {
+		t.Fatal(err)
+	}
+	// 8 shared tokens + seq 0's 2 + seq 1's 3 = 13 cells, in 4 blocks, not 6
+	if st := m.Stats(); st.Used != 4 || st.Shared != 2 || st.Tokens != 13 || st.Slack != 3 {
+		t.Fatalf("stats %+v, want 4 used, 2 shared, 13 tokens, slack 3", st)
+	}
+	if got := m.Table(1)[:2]; !slices.Equal(got, m.Table(0)[:2]) {
+		t.Fatalf("shared tables differ: %v vs %v", m.Table(0), m.Table(1))
+	}
+	// The shared blocks outlive their first holder.
+	if n := m.Release(0); n != 1 {
+		t.Fatalf("release(0) freed %d blocks, want 1 (only its own tail)", n)
+	}
+	if n := m.Release(1); n != 3 || m.Free() != 8 {
+		t.Fatalf("release(1) freed %d, %d free — want 3, the pool whole", n, m.Free())
+	}
+	if err := m.Check(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestShareOnlyFullBlocksIntoEmptyTables(t *testing.T) {
+	m := newManager(t, 4, 8)
+	_ = m.Reserve(0, 6) // one full block, one partial
+	if err := m.Share(1, 0, 2); err == nil {
+		t.Fatal("sharing a partial block must fail: its owner could still append to it")
+	}
+	if err := m.Share(1, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Share(1, 0, 1); err == nil {
+		t.Fatal("sharing into a table that already holds blocks must fail")
+	}
+}
+
+func TestMatchFindsTheLongestVerifiedPrefix(t *testing.T) {
+	m := newManager(t, 4, 8)
+	p := prompt()
+	h := PrefixHashes(p[:len(p)-1], 4) // 9 tokens: 2 full blocks
+	if len(h) != 2 {
+		t.Fatalf("%d hashes for 9 tokens in blocks of 4, want 2", len(h))
+	}
+	_ = m.Reserve(3, 10)
+	m.Register(3, p, h)
+
+	for name, tc := range map[string]struct {
+		toks []int32
+		want int
+	}{
+		"same prompt":          {prompt(), 2},
+		"differs in block 1":   {prompt(1, 2, 3, 4, 99), 1},
+		"differs in block 0":   {prompt(99), 0},
+		"same blocks, new end": {prompt(1, 2, 3, 4, 5, 6, 7, 8, 42), 2},
+	} {
+		n, src := m.Match(tc.toks, PrefixHashes(tc.toks[:len(tc.toks)-1], 4))
+		if n != tc.want || (n > 0 && src != 3) {
+			t.Errorf("%s: match %d blocks from seq %d, want %d from seq 3", name, n, src, tc.want)
+		}
+	}
+
+	// A hash collision, simulated: the hash matches, the stored tokens do not.
+	// The match must stop there instead of handing out the wrong KV.
+	m.content[m.Table(3)[1]][0] = 77
+	if n, _ := m.Match(p, h); n != 1 {
+		t.Fatalf("collision on block 1: matched %d blocks, want 1", n)
+	}
+}
+
+// A cached prefix lives exactly as long as some table holds it — and when two
+// sequences computed it independently, losing one copy keeps the other.
+func TestCacheFollowsTheLastHolder(t *testing.T) {
+	m := newManager(t, 4, 8)
+	p := prompt()
+	h := PrefixHashes(p[:9], 4)
+	_ = m.Reserve(0, 10)
+	m.Register(0, p, h)
+	_ = m.Reserve(1, 10) // the same prompt, computed again
+	m.Register(1, p, h)
+
+	m.Release(0)
+	if err := m.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if n, src := m.Match(p, h); n != 2 || src != 1 {
+		t.Fatalf("after the first copy went: match %d from seq %d, want 2 from seq 1", n, src)
+	}
+	m.Release(1)
+	if n, _ := m.Match(p, h); n != 0 || len(m.cache) != 0 {
+		t.Fatalf("after the last copy went: match %d, %d cache entries — want none", n, len(m.cache))
+	}
+}
+
+// Sharing under churn: sequences arrive (some forking a random holder's full
+// blocks), grow, and leave, with every invariant checked after every op.
+func TestRandomSharingKeepsInvariants(t *testing.T) {
+	const size, blocks, seqs, ops = 4, 32, 10, 10_000
+	m := newManager(t, size, blocks)
+	rng := rand.New(rand.NewPCG(2, 0))
+	var shares int
+	for i := 0; i < ops; i++ {
+		seq := engine.SeqID(rng.IntN(seqs))
+		_, held := m.tables[seq]
+		switch r := rng.IntN(6); {
+		case r == 0:
+			m.Release(seq)
+		case !held && r <= 3:
+			src := engine.SeqID(rng.IntN(seqs))
+			if full := m.fullBlocks(src); full > 0 && src != seq {
+				if err := m.Share(seq, src, 1+rng.IntN(full)); err != nil {
+					t.Fatalf("op %d: share: %v", i, err)
+				}
+				shares++
+			}
+		default:
+			if err := m.Reserve(seq, m.Tokens(seq)+1+rng.IntN(6)); err != nil && !errors.Is(err, ErrOutOfBlocks) {
+				t.Fatalf("op %d: reserve: %v", i, err)
+			}
+		}
+		if err := m.Check(); err != nil {
+			t.Fatalf("op %d: %v", i, err)
+		}
+	}
+	for seq := range engine.SeqID(seqs) {
+		m.Release(seq)
+	}
+	if m.Free() != blocks || shares < 500 {
+		t.Fatalf("after releasing everything: %d of %d free; %d shares exercised", m.Free(), blocks, shares)
+	}
 }

@@ -111,6 +111,19 @@ type Config struct {
 	// again a few steps after its prefill. 0 admits into the last free block.
 	Watermark int
 
+	// PrefixCache shares KV between requests whose prompts begin with the same
+	// tokens, in whole blocks: an admission whose leading blocks are cached
+	// forks them (seq_cp — the engine needs a unified cache) and prefills only
+	// the rest. Hits never change output: a fork copies cells, bit for bit.
+	PrefixCache bool
+	// Holders are spare sequence ids, Slots..Slots+Holders-1, that keep a
+	// finished request's prompt blocks cached once nobody running holds them,
+	// so a prefix outlives its last user. Evicted least-recently-used, and
+	// always before a request is kept waiting or preempted: a cached prefix is
+	// a guess about the future, a running request is work in hand. The engine
+	// needs Slots + Holders sequences (the shim's -q). Requires PrefixCache.
+	Holders int
+
 	// The KV pool, as the kv package accounts for it: Blocks blocks of
 	// BlockSize tokens, at most the engine's n_ctx.
 	BlockSize int
@@ -144,8 +157,16 @@ type active struct {
 	req      *Request
 	seq      engine.SeqID // the engine lane, valid only while admitted
 	produced int
-	out      []int32 // ids of the tokens produced so far, in order
-	admitted bool    // admitted at least once: queue wait is measured once
+	out      []int32  // ids of the tokens produced so far, in order
+	admitted bool     // admitted at least once: queue wait is measured once
+	hashes   []uint64 // prefix hashes of the prompt's full blocks (PrefixCache)
+}
+
+// holder is a spare sequence id keeping one cached prefix alive in the engine.
+type holder struct {
+	seq  engine.SeqID
+	busy bool  // holds a prefix
+	used int64 // last hit or retain, on the scheduler's use counter: LRU order
 }
 
 // written is how many KV positions the engine holds for this sequence: the
@@ -166,10 +187,33 @@ type Scheduler struct {
 	order    []engine.SeqID // active set in admission order, for stable stepping
 	freeSeqs []engine.SeqID // LIFO pool of slot ids, 0..Slots-1
 
+	holders []*holder // index i is sequence Slots+i
+	busy    int       // holders holding a prefix
+	uses    int64     // logical clock for holder recency; deterministic, unlike time
+
 	occ   Occupancy // integrated up to occAt
 	occAt time.Time
 	pre   Preemption
+	pfx   Prefix
 }
+
+// Prefix counts what the prefix cache saved. Monotonic; subtract snapshots.
+type Prefix struct {
+	Lookups      int // admissions that looked for a cached prefix
+	Hits         int // ... that found one
+	PromptTokens int // prompt tokens over all lookups
+	HitTokens    int // ... served by a fork instead of a prefill
+	Retained     int // finished requests' prefixes handed to a holder
+	Evicted      int // holder prefixes dropped to make room
+}
+
+func (p Prefix) Sub(b Prefix) Prefix {
+	return Prefix{p.Lookups - b.Lookups, p.Hits - b.Hits, p.PromptTokens - b.PromptTokens,
+		p.HitTokens - b.HitTokens, p.Retained - b.Retained, p.Evicted - b.Evicted}
+}
+
+// Prefix returns the prefix-cache counters so far.
+func (s *Scheduler) Prefix() Prefix { return s.pfx }
 
 // Preemption counts what OnDemand pays for its memory: requests thrown out
 // mid-generation, and the prefill work done a second time to bring them back.
@@ -199,8 +243,8 @@ func (s *Scheduler) Preemption() Preemption { return s.pre }
 type Occupancy struct {
 	Seconds  float64
 	Active   float64 // sequence-seconds: admitted, holding blocks (prefilling counts)
-	Reserved float64 // token-seconds of pool reserved
-	Written  float64 // token-seconds of KV the engine actually holds
+	Reserved float64 // token-seconds of pool reserved, cached prefixes included, shared cells once
+	Written  float64 // token-seconds of KV the engine actually holds, shared cells once
 }
 
 func (o Occupancy) Sub(b Occupancy) Occupancy {
@@ -217,12 +261,20 @@ func (s *Scheduler) advance() {
 		return
 	}
 	st := s.kv.Stats()
-	written := 0
-	for _, a := range s.activeBy {
-		written += a.written()
-	}
+	// Distinct cells: a prefix shared by five requests is held once. A
+	// sequence mid-admission has written nothing of its own yet; what it forked
+	// is already counted through the sequence it forked from.
+	written := s.kv.Cells(func(seq engine.SeqID) int {
+		if a, ok := s.activeBy[seq]; ok {
+			return a.written()
+		}
+		if s.isHolder(seq) {
+			return s.kv.Tokens(seq)
+		}
+		return 0
+	})
 	s.occ.Seconds += dt
-	s.occ.Active += dt * float64(st.Seqs)
+	s.occ.Active += dt * float64(st.Seqs-s.busy) // holders hold memory, not requests
 	s.occ.Reserved += dt * float64(st.Tokens)
 	s.occ.Written += dt * float64(written)
 	s.occAt = now
@@ -241,6 +293,9 @@ func New(be engine.Backend, clk clock.Clock, cfg Config) (*Scheduler, error) {
 	if cfg.SeqCap < 1 { // no "0 = unchecked": a missing capacity is a wiring bug
 		return nil, errors.New("sched: SeqCap must be >= 1")
 	}
+	if cfg.Holders < 0 || (cfg.Holders > 0 && !cfg.PrefixCache) {
+		return nil, errors.New("sched: Holders must be >= 0, and needs PrefixCache")
+	}
 	pool, err := kv.New(cfg.BlockSize, cfg.Blocks)
 	if err != nil {
 		return nil, fmt.Errorf("sched: %w", err)
@@ -255,6 +310,9 @@ func New(be engine.Backend, clk clock.Clock, cfg Config) (*Scheduler, error) {
 	}
 	for i := cfg.Slots - 1; i >= 0; i-- { // pop order 0,1,2... for legibility
 		s.freeSeqs = append(s.freeSeqs, engine.SeqID(i))
+	}
+	for i := range cfg.Holders {
+		s.holders = append(s.holders, &holder{seq: engine.SeqID(cfg.Slots + i)})
 	}
 	return s, nil
 }
@@ -274,7 +332,14 @@ func (s *Scheduler) Submit(r *Request) error {
 		return fmt.Errorf("%w: %d prompt + %d max_tokens = %d > %d",
 			ErrTooLong, len(r.Tokens), r.MaxTokens, need, s.cfg.Capacity())
 	}
-	s.queue = append(s.queue, &active{req: r, seq: -1})
+	a := &active{req: r, seq: -1}
+	if s.cfg.PrefixCache {
+		// Full blocks of all but the last prompt token: a hit must leave at
+		// least one token to prefill, because the engine samples the first
+		// output from the logits of the last token it prefilled.
+		a.hashes = kv.PrefixHashes(r.Tokens[:len(r.Tokens)-1], s.cfg.BlockSize)
+	}
+	s.queue = append(s.queue, a)
 	return nil
 }
 
@@ -378,8 +443,12 @@ func (s *Scheduler) admit() {
 	// Continuous: any free slot is filled immediately. The prefill this
 	// triggers stalls the running batch for its duration — that is the
 	// measured cost of this policy, not an accident.
-	for len(s.queue) > 0 && len(s.freeSeqs) > 0 && s.fits(s.queue[0]) {
-		s.admitOne()
+	for len(s.queue) > 0 && len(s.freeSeqs) > 0 {
+		n, src, ok := s.room(s.queue[0])
+		if !ok {
+			return
+		}
+		s.admitOne(n, src)
 	}
 }
 
@@ -395,12 +464,37 @@ func (s *Scheduler) need(a *active) int {
 	return len(a.req.Tokens) + a.req.MaxTokens
 }
 
-func (s *Scheduler) fits(a *active) bool {
-	seq := s.freeSeqs[len(s.freeSeqs)-1] // the id admitOne will take
-	return s.kv.Needed(seq, s.need(a))+s.cfg.Watermark <= s.kv.Free()
+// room decides whether the head request fits, and makes it fit when cached
+// prefixes are all that stand in the way: holders are evicted, least recently
+// used first, before anyone is kept waiting. Never the holder this request is
+// about to fork from — that would trade its hit for a full prefill.
+//
+// The blocks a request needs are its reservation minus the blocks it can
+// share. n is that match, in blocks; src the sequence to fork them from.
+func (s *Scheduler) room(a *active) (n int, src engine.SeqID, ok bool) {
+	for {
+		n, src = s.match(a)
+		if s.kv.Blocks(s.need(a))-n+s.cfg.Watermark <= s.kv.Free() {
+			return n, src, true
+		}
+		protect := kv.BlockID(-1)
+		if n > 0 {
+			protect = s.kv.Table(src)[n-1]
+		}
+		if !s.evictHolder(n, protect) {
+			return 0, -1, false
+		}
+	}
 }
 
-func (s *Scheduler) admitOne() {
+func (s *Scheduler) match(a *active) (int, engine.SeqID) {
+	if len(a.hashes) == 0 {
+		return 0, -1
+	}
+	return s.kv.Match(a.req.Tokens, a.hashes)
+}
+
+func (s *Scheduler) admitOne(n int, src engine.SeqID) {
 	a := s.queue[0]
 	s.queue = s.queue[1:]
 	r := a.req
@@ -413,9 +507,17 @@ func (s *Scheduler) admitOne() {
 	seq := s.freeSeqs[len(s.freeSeqs)-1]
 	s.freeSeqs = s.freeSeqs[:len(s.freeSeqs)-1]
 
-	// fits() checked exactly this, so a failure here is a bookkeeping bug.
+	// room() checked exactly this, so a failure here is a bookkeeping bug.
 	s.advance()
+	if n > 0 {
+		if err := s.kv.Share(seq, src, n); err != nil {
+			s.freeSeqs = append(s.freeSeqs, seq)
+			done(r, "error")
+			return
+		}
+	}
 	if err := s.kv.Reserve(seq, s.need(a)); err != nil {
+		s.kv.Release(seq)
 		s.freeSeqs = append(s.freeSeqs, seq)
 		done(r, "error")
 		return
@@ -446,8 +548,20 @@ func (s *Scheduler) admitOne() {
 	if a.produced > 0 {
 		tokens = append(r.Tokens[:len(r.Tokens):len(r.Tokens)], a.out...)
 	}
+	// A cache hit: the first pos positions come from src's cells, copied by
+	// seq_cp — metadata, no compute — and the prefill starts after them.
+	pos := n * s.cfg.BlockSize
+	if n > 0 {
+		if err := s.be.Fork(src, seq, int32(pos)); err != nil {
+			s.advance()
+			s.kv.Release(seq)
+			s.freeSeqs = append(s.freeSeqs, seq)
+			done(r, "error")
+			return
+		}
+	}
 	start := s.clk.Now()
-	err := s.be.Prefill(seq, tokens, 0)
+	err := s.be.Prefill(seq, tokens[pos:], int32(pos))
 	s.advance() // the prefill's duration: reserved, nothing written yet
 	if err != nil {
 		s.kv.Release(seq)
@@ -457,8 +571,25 @@ func (s *Scheduler) admitOne() {
 	}
 	if a.produced > 0 {
 		s.pre.Recomputes++
-		s.pre.RecomputedTokens += len(tokens)
+		s.pre.RecomputedTokens += len(tokens) - pos
 		s.pre.RecomputeTime += s.clk.Now().Sub(start)
+	}
+	if s.cfg.PrefixCache {
+		// The prompt's blocks now exist in the engine: from here on they can
+		// be found by the next request with the same prefix.
+		s.kv.Register(seq, r.Tokens, a.hashes)
+		s.pfx.Lookups++
+		s.pfx.PromptTokens += len(r.Tokens)
+		if n > 0 {
+			s.pfx.Hits++
+			s.pfx.HitTokens += pos
+			b := s.kv.Table(seq)[n-1]
+			for _, h := range s.holders {
+				if h.busy && s.kv.Holds(h.seq, n-1, b) {
+					s.touch(h)
+				}
+			}
+		}
 	}
 
 	a.seq = seq
@@ -483,6 +614,9 @@ next:
 		seq := s.order[i]
 		a := s.activeBy[seq]
 		for s.kv.Needed(seq, a.written()+1) > s.kv.Free() {
+			if s.evictHolder(0, -1) {
+				continue // a cached prefix goes before a running request does
+			}
 			victim := s.activeBy[s.order[len(s.order)-1]]
 			s.preempt(victim)
 			if victim == a {
@@ -545,7 +679,12 @@ func (s *Scheduler) reapCancelled() {
 }
 
 // finish releases a sequence: evict its KV, return its blocks and slot, notify.
+// Its prompt prefix may live on in a holder first — not after an error, when
+// nobody can vouch for what the engine holds.
 func (s *Scheduler) finish(a *active, reason string) {
+	if reason != "error" {
+		s.retain(a)
+	}
 	_, _ = s.be.Evict(a.seq, 0, -1) // a leaked slot is leaked KV
 	s.advance()
 	s.release(a)
@@ -553,6 +692,89 @@ func (s *Scheduler) finish(a *active, reason string) {
 		a.req.M.Finish(s.clk.Now())
 	}
 	done(a.req, reason)
+}
+
+// retain hands a finishing request's prompt blocks to a holder, unless
+// someone else (a running request or another holder) already keeps that exact
+// prefix alive. The fork is a metadata copy; the blocks change owner, not
+// place, so retaining costs no memory the request was not already holding.
+func (s *Scheduler) retain(a *active) {
+	n := len(a.hashes)
+	if len(s.holders) == 0 || n == 0 {
+		return
+	}
+	t := s.kv.Table(a.seq)
+	if len(t) < n || s.kv.Refs(t[n-1]) > 1 {
+		return
+	}
+	h := s.idleHolder()
+	if err := s.be.Fork(a.seq, h.seq, int32(n*s.cfg.BlockSize)); err != nil {
+		return // keep serving; the prefix is simply not cached
+	}
+	s.advance()
+	if err := s.kv.Share(h.seq, a.seq, n); err != nil {
+		_, _ = s.be.Evict(h.seq, 0, -1)
+		return
+	}
+	h.busy = true
+	s.busy++
+	s.touch(h)
+	s.pfx.Retained++
+}
+
+// idleHolder returns an empty holder, evicting the least recently used one
+// when all are busy: the newest prefix is the likeliest to be asked for again.
+func (s *Scheduler) idleHolder() *holder {
+	var lru *holder
+	for _, h := range s.holders {
+		if !h.busy {
+			return h
+		}
+		if lru == nil || h.used < lru.used {
+			lru = h
+		}
+	}
+	s.dropHolder(lru)
+	return lru
+}
+
+// evictHolder drops the least recently used busy holder, except one holding
+// block `protect` at index n-1 (the prefix an admission is about to fork).
+// False when there is nothing left to evict.
+func (s *Scheduler) evictHolder(n int, protect kv.BlockID) bool {
+	var lru *holder
+	for _, h := range s.holders {
+		if !h.busy || (protect >= 0 && s.kv.Holds(h.seq, n-1, protect)) {
+			continue
+		}
+		if lru == nil || h.used < lru.used {
+			lru = h
+		}
+	}
+	if lru == nil {
+		return false
+	}
+	s.dropHolder(lru)
+	return true
+}
+
+func (s *Scheduler) dropHolder(h *holder) {
+	_, _ = s.be.Evict(h.seq, 0, -1)
+	s.advance()
+	s.kv.Release(h.seq)
+	h.busy = false
+	s.busy--
+	s.pfx.Evicted++
+}
+
+func (s *Scheduler) touch(h *holder) {
+	s.uses++
+	h.used = s.uses
+}
+
+func (s *Scheduler) isHolder(seq engine.SeqID) bool {
+	i := int(seq) - s.cfg.Slots
+	return i >= 0 && i < len(s.holders) && s.holders[i].busy
 }
 
 func (s *Scheduler) failAll(err error) {
@@ -568,7 +790,9 @@ func (s *Scheduler) failAll(err error) {
 //  2. every active sequence holds exactly [0, written) in the engine, and
 //     written never exceeds its reservation — under OnDemand, equals it: a
 //     reservation there is taken one token ahead and spent by the step
-//  3. every free sequence id is empty in the engine and owns no blocks — a
+//  3. every busy holder holds exactly its prefix in the engine, and an idle
+//     one holds nothing
+//  4. every free sequence id is empty in the engine and owns no blocks — a
 //     leaked sequence is leaked memory nobody will ever free
 //
 // Drift between Go's accounting and the engine is the bug class that shows up
@@ -591,6 +815,17 @@ func (s *Scheduler) verify() error {
 		}
 		if lo != 0 || int(hi) != w-1 {
 			return fmt.Errorf("sched: verify: seq %d: engine holds [%d,%d], scheduler expects [0,%d]", seq, lo, hi, w-1)
+		}
+	}
+	// A holder holds exactly its prefix; an idle one, nothing at all.
+	for _, h := range s.holders {
+		lo, hi, err := s.be.PosRange(h.seq)
+		if err != nil {
+			return fmt.Errorf("sched: verify: %w", err)
+		}
+		if n := s.kv.Tokens(h.seq); h.busy != (n > 0) || (n > 0 && (lo != 0 || int(hi) != n-1)) || (n == 0 && lo != -1) {
+			return fmt.Errorf("sched: verify: holder seq %d (busy %v): engine holds [%d,%d], pool %d tokens",
+				h.seq, h.busy, lo, hi, n)
 		}
 	}
 	for _, seq := range s.freeSeqs {
