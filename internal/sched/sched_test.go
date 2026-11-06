@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/abhiEENgituser/Quanta/internal/clock"
+	"github.com/abhiEENgituser/Quanta/internal/engine"
 	"github.com/abhiEENgituser/Quanta/internal/engine/costmodel"
 	"github.com/abhiEENgituser/Quanta/internal/engine/synthetic"
+	"github.com/abhiEENgituser/Quanta/internal/metrics"
 )
 
 // Round-number params so every expected instant is exact mental arithmetic:
@@ -53,6 +55,11 @@ func newEnv(t *testing.T, cfg Config) *env {
 // submit adds a request whose lifecycle events land in the env log with their
 // virtual timestamps — the deterministic event trace the assertions read.
 func (e *env) submit(id string, promptTokens, maxTokens int) {
+	e.submitWith(id, promptTokens, maxTokens, nil)
+}
+
+// submitWith lets a test add hooks (metrics, OnToken, Cancelled) before Submit.
+func (e *env) submitWith(id string, promptTokens, maxTokens int, with func(*Request)) {
 	r := &Request{
 		ID:        id,
 		Tokens:    make([]int32, promptTokens),
@@ -61,6 +68,9 @@ func (e *env) submit(id string, promptTokens, maxTokens int) {
 			e.log = append(e.log, fmt.Sprintf("%dms %s done(%s)",
 				e.clk.Now().Sub(time.Unix(0, 0)).Milliseconds(), id, reason))
 		},
+	}
+	if with != nil {
+		with(r)
 	}
 	if err := e.s.Submit(r); err != nil {
 		panic(err)
@@ -353,6 +363,127 @@ func TestVerifyCatchesDrift(t *testing.T) {
 		if _, err := e.s.Tick(); err == nil || !strings.Contains(err.Error(), "verify") {
 			t.Errorf("%s: want a verify error, got %v", name, err)
 		}
+	}
+}
+
+// The same four requests under both memory policies, in exact timestamps.
+// Pool = 4 blocks of 4 tokens; each request is 3 prompt + 5 output = 8 tokens
+// = 2 blocks at the end, but only 4 tokens (1 block) after its first step.
+//
+// Reserve: a and b take 2 blocks each; c and d wait for them.
+//
+//	prefill a, b ->200; 5 steps B=2 at 20ms ->300: a, b done
+//	prefill c, d ->500; 5 steps ->600: c, d done
+//
+// OnDemand: all four fit on their first block, and then the pool is full.
+//
+//	prefill a..d ->400; step B=4 (30ms) ->430: everyone at 4 tokens, 1 block
+//	tick 2: a needs a 2nd block -> preempt d (newest); b -> preempt c.
+//	        c, d rejoin the queue head, in FCFS order, and do not fit.
+//	4 steps B=2 ->510: a, b done
+//	recompute c, d: prefill 3 prompt + 1 produced each ->710
+//	4 steps B=2 ->790: c, d done
+//
+// On-demand LOSES here, and the trace says exactly why: c and d's first
+// prefills (200ms) were spent, thrown away, and paid again. Memory admitted
+// work the batch could not keep — the cost side of the policy, isolated.
+//
+// Watermark 2: admission must leave two blocks free — exactly the room a and
+// b will grow into. a and b get in (3, then 2 left), c would leave 1, so it
+// waits — and the run is reserve's, to the millisecond, nothing preempted.
+// (Watermark 1 is not enough: c gets in on the last spare block, and b's
+// growth preempts it 25ms later. Headroom only helps if it covers the growth.)
+func TestPreemptionByRecomputeExactTrace(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mem  Memory
+		wm   int
+		want []string
+		pre  Preemption
+	}{
+		{"reserve", Reserve, 0, []string{"300ms a done(length)", "300ms b done(length)", "600ms c done(length)", "600ms d done(length)"},
+			Preemption{}},
+		{"on-demand", OnDemand, 0, []string{"510ms a done(length)", "510ms b done(length)", "790ms c done(length)", "790ms d done(length)"},
+			Preemption{Preempted: 2, Recomputes: 2, RecomputedTokens: 8, RecomputeTime: 200 * time.Millisecond}},
+		{"on-demand watermark 2", OnDemand, 2, []string{"300ms a done(length)", "300ms b done(length)", "600ms c done(length)", "600ms d done(length)"},
+			Preemption{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, Config{Slots: 4, Policy: Continuous, Memory: tc.mem, Watermark: tc.wm, BlockSize: 4, Blocks: 4})
+			reg := metrics.NewRegistry()
+			ids := map[string][]int32{}
+			for _, id := range []string{"a", "b", "c", "d"} {
+				e.submitWith(id, 3, 5, func(r *Request) {
+					r.M = metrics.NewRequest(reg, e.clk.Now())
+					r.OnToken = func(tok engine.Token) { ids[id] = append(ids[id], tok.ID) }
+				})
+			}
+			e.run(t, 50)
+			e.assertLog(t, tc.want...)
+			if got := e.s.Preemption(); got != tc.pre {
+				t.Errorf("preemption = %+v, want %+v", got, tc.pre)
+			}
+			// The synthetic engine's token id is the position it was written at,
+			// so a recompute that resumed anywhere but where it stopped — a token
+			// repeated, or one skipped — shows up as a broken sequence here.
+			for id, got := range ids {
+				if fmt.Sprint(got) != "[3 4 5 6 7]" {
+					t.Errorf("%s emitted positions %v, want [3 4 5 6 7]", id, got)
+				}
+			}
+			// Queue wait is the wait for the FIRST admission. A readmission is
+			// not a second arrival: its delay lands in the ITL gap it causes.
+			if n := reg.Snapshot()[metrics.HistQueueWait].Count; n != 4 {
+				t.Errorf("queue wait recorded %d times for 4 requests", n)
+			}
+		})
+	}
+}
+
+// Under load, on-demand must still finish everything, preempt repeatedly, and
+// give every block back. Verify runs every tick: the reservation equals what
+// was written at every step, through every preemption and recompute.
+func TestOnDemandUnderPressureFinishesEverything(t *testing.T) {
+	e := newEnv(t, Config{Slots: 6, Policy: Continuous, Memory: OnDemand, BlockSize: 4, Blocks: 12})
+	for i := 0; i < 30; i++ {
+		e.submit(fmt.Sprintf("r%d", i), 3+i%7, 5+(i*7)%30)
+	}
+	e.run(t, 2000)
+	if len(e.log) != 30 {
+		t.Fatalf("%d of 30 requests finished", len(e.log))
+	}
+	for _, ev := range e.log {
+		if !strings.Contains(ev, "done(length)") {
+			t.Fatalf("a request ended other than by length: %s", ev)
+		}
+	}
+	if p := e.s.Preemption(); p.Preempted == 0 || p.Recomputes != p.Preempted {
+		t.Fatalf("preemption = %+v, want some, every one recomputed", p)
+	}
+	if st := e.s.KVStats(); st.Used != 0 || st.Free != 12 {
+		t.Fatalf("pool after run: %+v, want all 12 blocks free", st)
+	}
+}
+
+// A preempted request waiting in the queue can still be cancelled; it must
+// leave without being recomputed.
+func TestPreemptedRequestCanBeCancelled(t *testing.T) {
+	e := newEnv(t, Config{Slots: 2, Policy: Continuous, Memory: OnDemand, BlockSize: 4, Blocks: 2})
+	cancelled := false
+	e.submit("a", 3, 5)
+	e.submitWith("b", 3, 5, func(r *Request) { r.Cancelled = func() bool { return cancelled } })
+	for i := 0; i < 2; i++ { // tick 2: a grows into b's block, b is preempted
+		if _, err := e.s.Tick(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.s.Preemption().Preempted != 1 || e.s.QueueDepth() != 1 {
+		t.Fatalf("precondition: %+v, queue %d — want b preempted and queued", e.s.Preemption(), e.s.QueueDepth())
+	}
+	cancelled = true
+	e.run(t, 20)
+	if len(e.log) != 2 || !strings.Contains(e.log[0], "b done(cancelled)") || e.s.Preemption().Recomputes != 0 {
+		t.Fatalf("want b cancelled from the queue, never recomputed: %v %+v", e.log, e.s.Preemption())
 	}
 }
 

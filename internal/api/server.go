@@ -50,6 +50,7 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/generate", s.handleGenerate)
 	mux.HandleFunc("GET /v1/metrics", s.handleMetrics)
+	mux.HandleFunc("GET /v1/sched", s.handleSched)
 	return mux
 }
 
@@ -206,4 +207,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	// Quantiles marshal with time.Duration fields as integer nanoseconds —
 	// exact, and trivial for the bench harness to parse.
 	_ = json.NewEncoder(w).Encode(s.reg.Snapshot())
+}
+
+// handleSched is the scheduler's side of a run: memory held, preemptions, the
+// recompute they cost. As of the last tick — the driver publishes it.
+func (s *Server) handleSched(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(s.drv.Stats())
 }

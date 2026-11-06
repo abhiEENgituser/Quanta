@@ -289,6 +289,82 @@ func TestForkSharesPrefix(t *testing.T) {
 	}
 }
 
+// TestRecomputeIsSameModelNotSameBits is preemption by recompute on the real
+// model, at several preemption points: generate k tokens, throw the whole cache
+// away, prefill prompt + those k tokens in one pass, generate the rest, and
+// compare token by token with the uninterrupted run.
+//
+// What it asserts is what bookkeeping decides: the FIRST token after the
+// recompute must be the one the preemption interrupted. A wrong position, or
+// an output token dropped or repeated, breaks exactly that token.
+//
+// What it only measures is bit-exactness, because there is none to assert.
+// The first run builds positions one decode at a time; the recompute builds
+// them in one batched prefill, a different kernel with a different summation
+// order. The K/V values differ in the last bits, and where two tokens nearly
+// tie, greedy can flip — first measured at k=8: " also" became " located" at
+// token 20. Fork does not have this problem (it copies the cells:
+// TestForkSharesPrefix is exact); recompute is the same model, not the same
+// bits. The divergence points are logged for docs/memory.md.
+func TestRecomputeIsSameModelNotSameBits(t *testing.T) {
+	c := dialOrSkip(t)
+	const total = 20
+
+	toks, err := c.Tokenize("The capital of France is", true)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	// gen runs seq 0 for total tokens, preempting by recompute after k (k=0:
+	// never), and returns the token ids it emitted.
+	gen := func(k int) []int32 {
+		reset(t, c, 0)
+		if err := c.Prefill(0, toks, 0); err != nil {
+			t.Fatalf("prefill: %v", err)
+		}
+		var ids []int32
+		for i := 0; i < total; i++ {
+			if k > 0 && i == k {
+				reset(t, c, 0) // the preemption: every cell of seq 0 gone
+				if min, max, _ := c.PosRange(0); min != -1 || max != -1 {
+					t.Fatalf("k=%d: after evict, pos_range = [%d,%d], want empty", k, min, max)
+				}
+				if err := c.Prefill(0, append(toks[:len(toks):len(toks)], ids...), 0); err != nil {
+					t.Fatalf("k=%d: recompute prefill: %v", k, err)
+				}
+			}
+			res, err := c.Step([]engine.SeqID{0})
+			if err != nil {
+				t.Fatalf("k=%d: step %d: %v", k, i, err)
+			}
+			ids = append(ids, res.Tokens[0].ID)
+		}
+		return ids
+	}
+
+	ref := gen(0)
+	for _, k := range []int{1, 2, 4, 8, 12, 16} {
+		got := gen(k)
+		if got[k] != ref[k] {
+			t.Errorf("k=%d: first token after recompute is %d, want %d — the recompute resumed at the wrong place",
+				k, got[k], ref[k])
+			continue
+		}
+		div := -1
+		for i := range ref {
+			if got[i] != ref[i] {
+				div = i
+				break
+			}
+		}
+		if div < 0 {
+			t.Logf("k=%2d: all %d tokens identical to the uninterrupted run", k, total)
+		} else {
+			t.Logf("k=%2d: first %d tokens after the recompute identical; diverges at token %d (%d -> %d)",
+				k, div-k, div+1, ref[div], got[div])
+		}
+	}
+}
+
 // TestFullCacheIsRecoverable: running out of KV cells must be decode_rc 1
 // with NOTHING changed — neither llama.cpp's cache nor the shim's own state —
 // so the scheduler can free memory and retry. Needs a tiny unified shim:

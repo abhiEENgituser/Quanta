@@ -1,0 +1,20 @@
+# governor=performance load=2.96 2.72 2.08 3/1689 232680
+
+=== quanta-bench: rate=0.20 req/s window=7m38s ===
+requests: sent=100 ok=100 failed=0 recorded=94
+cpu MHz during run: mean=0 min=400
+throughput: 26.8 tokens/s across recorded window
+finish: map[length:94]
+ttft   n=94    p50=1.366015s  p95=58.884095s p99=1m0.030975s max=1m0.030975s
+itl    n=12179 p50=66.047ms   p95=109.631ms  p99=2.150399s  max=17.416191s
+e2e    n=94    p50=15.204351s p95=1m0.030975s p99=1m0.030975s max=1m0.030975s
+drift  n=94    p50=447µs      p95=1.023ms    p99=1.087ms    max=2.111ms
+drift: OK (first half 428.956µs, second half 529.037µs)
+
+--- server-side (/v1/metrics; accumulates since quantad start) ---
+{"e2e":{"Count":100,"P50":13467647000,"P95":60030975000,"P99":60030975000,"P999":60030975000,"Max":60030975000,"Saturated":18},"itl":{"Count":12619,"P50":65215000,"P95":109503000,"P99":2138111000,"P999":6000639000,"Max":17416191000,"Saturated":0},"ttft":{"Count":100,"P50":1258495000,"P95":58884095000,"P99":60030975000,"P999":60030975000,"Max":60030975000,"Saturated":4},"ttft_prefill":{"Count":100,"P50":1022975000,"P95":2138111000,"P99":2265087000,"P999":2965503000,"Max":2965503000,"Saturated":0},"ttft_queue_wait":{"Count":100,"P50":272639000,"P95":57475071000,"P99":60030975000,"P999":60030975000,"Max":60030975000,"Saturated":4}}
+
+
+--- server-side (/v1/sched; memory and preemption, as of the last tick) ---
+{"active":0,"queued":0,"kv":{"Blocks":64,"Used":0,"Free":64,"Seqs":0,"Tokens":0,"Slack":0},"occupancy":{"Seconds":478.7295288939993,"Active":1423.5433916560069,"Reserved":254945.05458848504,"Written":236147.9850500622},"preemption":{"Preempted":47,"Recomputes":47,"RecomputedTokens":6119,"RecomputeTime":58157893307}}
+

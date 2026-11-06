@@ -44,6 +44,8 @@ func main() {
 		kvBlock    = flag.Int("kv-block", 16, "tokens per KV block (accounting granularity)")
 		slots      = flag.Int("slots", 1, "concurrent sequences — must equal the shim's -q")
 		policyName = flag.String("policy", "continuous", "admission policy: static | continuous")
+		memoryName = flag.String("memory", "reserve", "KV memory: reserve (worst case up front) | on-demand (grow, preempt by recompute)")
+		watermark  = flag.Int("watermark", 0, "on-demand: blocks admission leaves free for the running batch to grow into")
 		verify     = flag.Bool("verify", false, "check KV bookkeeping against the engine every tick (one extra call per slot)")
 	)
 	flag.Parse()
@@ -57,11 +59,20 @@ func main() {
 	default:
 		log.Fatalf("quantad: unknown -policy %q", *policyName)
 	}
+	var memory sched.Memory
+	switch *memoryName {
+	case "reserve":
+		memory = sched.Reserve
+	case "on-demand":
+		memory = sched.OnDemand
+	default:
+		log.Fatalf("quantad: unknown -memory %q", *memoryName)
+	}
 	if *slots < 1 || *kvBlock < 1 || *maxContext < *kvBlock {
 		log.Fatalf("quantad: need -slots >= 1, -kv-block >= 1, -max-context >= -kv-block")
 	}
 	cfg := sched.Config{
-		Slots: *slots, Policy: policy, Verify: *verify,
+		Slots: *slots, Policy: policy, Memory: memory, Watermark: *watermark, Verify: *verify,
 		BlockSize: *kvBlock, Blocks: *maxContext / *kvBlock, // a partial last block is not promised
 		SeqCap: *maxContext, // unified semantics; a split shim lowers it below
 	}
@@ -113,8 +124,8 @@ func main() {
 	reg := metrics.NewRegistry()
 	srv := api.New(be, drv, reg, time.Now, api.Config{MaxTokens: *maxTokens, SeqCap: cfg.Capacity()})
 
-	log.Printf("quantad: engine=%s policy=%s slots=%d kv=%s %dx%d seq_cap=%d verify=%v, serving http://%s",
-		*engineKind, policy, *slots, mode, cfg.Blocks, cfg.BlockSize, cfg.Capacity(), *verify, *listen)
+	log.Printf("quantad: engine=%s policy=%s slots=%d kv=%s %dx%d seq_cap=%d memory=%s watermark=%d verify=%v, serving http://%s",
+		*engineKind, policy, *slots, mode, cfg.Blocks, cfg.BlockSize, cfg.Capacity(), memory, *watermark, *verify, *listen)
 	log.Fatal(http.ListenAndServe(*listen, srv.Routes()))
 }
 

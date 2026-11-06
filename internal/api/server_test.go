@@ -160,6 +160,31 @@ func TestMetricsRecordedPerRequest(t *testing.T) {
 	}
 }
 
+// /v1/sched is the driver's published copy of the scheduler's state. The
+// response can beat the publish (OnDone fires inside the tick, the copy is
+// taken after it), so the test waits for the tick to land.
+func TestSchedStatsPublishedByDriver(t *testing.T) {
+	be := &fakeBackend{pieces: [][]byte{[]byte("a"), []byte("b"), []byte("c")}}
+	srv, _ := newServer(t, be, 1, Config{MaxTokens: 64, SeqCap: 2048})
+	generate(t, srv, `{"prompt":"hi"}`)
+
+	var st SchedStats
+	for i := 0; i < 100; i++ {
+		rec := httptest.NewRecorder()
+		srv.Routes().ServeHTTP(rec, httptest.NewRequest("GET", "/v1/sched", nil))
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatalf("/v1/sched is not json: %v: %s", err, rec.Body)
+		}
+		if st.Active == 0 && st.Occupancy.Seconds > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st.Active != 0 || st.Queued != 0 || st.KV.Used != 0 || st.Occupancy.Seconds <= 0 || st.Occupancy.Active <= 0 {
+		t.Fatalf("after one finished request: %+v — want nothing held, and its time integrated", st)
+	}
+}
+
 // Omitted max_tokens means "as much as fits": 10-slot, 5-token prompt -> 5,
 // not the 64 cap. The scripted backend has 8 tokens; only 5 may be produced.
 func TestOmittedMaxTokensFitsTheSlot(t *testing.T) {

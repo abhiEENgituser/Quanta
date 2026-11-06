@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"sync/atomic"
 
+	"github.com/abhiEENgituser/Quanta/internal/kv"
 	"github.com/abhiEENgituser/Quanta/internal/sched"
 )
 
@@ -16,6 +18,28 @@ type Driver struct {
 	s       *sched.Scheduler
 	submit  chan *sched.Request
 	onError func(error) // step failures; the affected requests already got OnDone("error")
+	stats   atomic.Pointer[SchedStats]
+}
+
+// SchedStats is the scheduler's own view, published by the driver after every
+// tick. A copy, not a window into the scheduler: the scheduler has no locks,
+// so any other goroutine reading it directly would race the driver.
+type SchedStats struct {
+	Active     int              `json:"active"`
+	Queued     int              `json:"queued"`
+	KV         kv.Stats         `json:"kv"`
+	Occupancy  sched.Occupancy  `json:"occupancy"`  // integrated to the last tick
+	Preemption sched.Preemption `json:"preemption"` // durations in nanoseconds
+}
+
+// Stats returns the snapshot taken after the most recent tick.
+func (d *Driver) Stats() SchedStats { return *d.stats.Load() }
+
+func (d *Driver) publish() {
+	d.stats.Store(&SchedStats{
+		Active: d.s.ActiveCount(), Queued: d.s.QueueDepth(), KV: d.s.KVStats(),
+		Occupancy: d.s.Occupancy(), Preemption: d.s.Preemption(),
+	})
 }
 
 // The buffer absorbs a burst of arrivals while a tick runs (a tick can hold
@@ -25,7 +49,9 @@ type Driver struct {
 const submitBuffer = 1024
 
 func NewDriver(s *sched.Scheduler, onError func(error)) *Driver {
-	return &Driver{s: s, submit: make(chan *sched.Request, submitBuffer), onError: onError}
+	d := &Driver{s: s, submit: make(chan *sched.Request, submitBuffer), onError: onError}
+	d.publish() // readable before the first tick
+	return d
 }
 
 // Submit hands r to the driver goroutine. It blocks only if the buffer is full,
@@ -71,6 +97,7 @@ func (d *Driver) Run(ctx context.Context) {
 		if _, err := d.s.Tick(); err != nil && d.onError != nil {
 			d.onError(err)
 		}
+		d.publish()
 		if ctx.Err() != nil {
 			return
 		}

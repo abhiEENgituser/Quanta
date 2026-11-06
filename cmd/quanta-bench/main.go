@@ -158,9 +158,10 @@ func main() {
 	writeCSV(*outPath, results)
 	window := recordedWindow(results)
 	summarize(os.Stderr, reg, results, *rate, window, mhzMean, mhzMin)
-	server := scrapeServerMetrics(os.Stderr, client, *target)
+	server := scrapeServerMetrics(os.Stderr, client, *target, "/v1/metrics", "accumulates since quantad start")
+	schedView := scrapeServerMetrics(os.Stderr, client, *target, "/v1/sched", "memory and preemption, as of the last tick")
 	if *sumPath != "" {
-		writeSummary(*sumPath, reg, results, *rate, *seed, window, server, mhzMean, mhzMin)
+		writeSummary(*sumPath, reg, results, *rate, *seed, window, server, schedView, mhzMean, mhzMin)
 	}
 
 	// A run in which nothing succeeded must fail loudly. This binary once
@@ -359,11 +360,12 @@ func writeCSV(path string, results []result) {
 	}
 }
 
-// scrapeServerMetrics prints quantad's own view at run end, so the report
-// shows the same requests from both sides of the wire: the client sees TTFT,
-// the server splits it into queue wait vs prefill.
-func scrapeServerMetrics(w io.Writer, client *http.Client, target string) json.RawMessage {
-	resp, err := client.Get(target + "/v1/metrics")
+// scrapeServerMetrics prints one of quantad's own views at run end, so the
+// report shows the same requests from both sides of the wire: the client sees
+// TTFT, the server splits it into queue wait vs prefill (/v1/metrics) and
+// says what memory cost (/v1/sched).
+func scrapeServerMetrics(w io.Writer, client *http.Client, target, path, note string) json.RawMessage {
+	resp, err := client.Get(target + path)
 	if err != nil {
 		return nil
 	}
@@ -372,7 +374,7 @@ func scrapeServerMetrics(w io.Writer, client *http.Client, target string) json.R
 	if err != nil {
 		return nil
 	}
-	fmt.Fprintf(w, "\n--- server-side (/v1/metrics; accumulates since quantad start) ---\n%s\n", body)
+	fmt.Fprintf(w, "\n--- server-side (%s; %s) ---\n%s\n", path, note, body)
 	if !json.Valid(body) {
 		return nil
 	}
@@ -382,7 +384,7 @@ func scrapeServerMetrics(w io.Writer, client *http.Client, target string) json.R
 // writeSummary is the machine-readable run report: what compare scripts read
 // instead of scraping the human log. Durations are integer nanoseconds.
 func writeSummary(path string, reg *metrics.Registry, results []result, rate float64, seed uint64,
-	window time.Duration, server json.RawMessage, mhzMean, mhzMin float64) {
+	window time.Duration, server, schedView json.RawMessage, mhzMean, mhzMin float64) {
 	var sent, ok, recorded, tokens int
 	for _, r := range results {
 		sent++
@@ -410,6 +412,7 @@ func writeSummary(path string, reg *metrics.Registry, results []result, rate flo
 		"mhz_mean":       mhzMean, "mhz_min": mhzMin,
 		"client": reg.Snapshot(),
 		"server": server,
+		"sched":  schedView,
 	}
 	data, _ := json.MarshalIndent(sum, "", "  ")
 	if err := os.WriteFile(path, data, 0o644); err != nil {

@@ -33,6 +33,8 @@ const maxCalibratedBatch = 6
 type simConfig struct {
 	Params       costmodel.Params
 	Policy       sched.Policy
+	Memory       sched.Memory
+	Watermark    int // blocks on-demand admission leaves free
 	Slots        int
 	Ctx          int  // engine n_ctx: the KV pool
 	BlockSize    int  // KV accounting block, tokens
@@ -43,12 +45,19 @@ type simConfig struct {
 	PromptTokens int
 	OutMin       int // output length is uniform in [OutMin, OutMax] — the variation
 	OutMax       int // static batching's idle slots come from; equal lengths would hide them
+	// MaxTokensCap > 0: every request declares max_tokens = this cap and stops
+	// at its drawn length by EOS, as real clients do — they send a cap, not
+	// the answer's length. 0: max_tokens IS the drawn length (Phase 3's
+	// workload, and quanta-bench's, whose shim runs with EOS ignored).
+	MaxTokensCap int
 	Warmup       time.Duration
 	Seed         uint64
 }
 
 type simResult struct {
 	Policy     string
+	Memory     string
+	Cap        int
 	Rate       float64
 	Slots      int
 	Recorded   int
@@ -67,6 +76,11 @@ type simResult struct {
 	MeanActive  float64
 	ReservedPct float64 // % of pool tokens reserved
 	WrittenPct  float64 // % of pool tokens actually holding KV
+
+	// What on-demand memory paid, over the same window: preemptions per 1000
+	// recorded requests, and the share of engine time spent recomputing.
+	PreemptPer1k float64
+	RecomputePct float64
 }
 
 type arrival struct {
@@ -79,6 +93,9 @@ func main() {
 	var (
 		paramsPath = flag.String("params", "internal/engine/costmodel/params.json", "fitted cost model")
 		policy     = flag.String("policy", "continuous", "static | continuous")
+		memory     = flag.String("memory", "reserve", "reserve (worst case up front) | on-demand (grow, preempt by recompute)")
+		watermark  = flag.Int("watermark", 0, "on-demand: blocks admission must leave free for the batch to grow into")
+		capTokens  = flag.Int("max-tokens-cap", 0, "requests declare this max_tokens and stop at their drawn length by EOS (0 = declare the drawn length)")
 		slots      = flag.Int("slots", 4, "concurrent sequences (the shim's -q)")
 		ctx        = flag.Int("ctx", 2048, "engine n_ctx: the KV pool, in tokens")
 		kvBlock    = flag.Int("kv-block", 16, "tokens per KV block")
@@ -114,8 +131,17 @@ func main() {
 	default:
 		log.Fatalf("unknown -policy %q", *policy)
 	}
+	var mem sched.Memory
+	switch *memory {
+	case "reserve":
+		mem = sched.Reserve
+	case "on-demand":
+		mem = sched.OnDemand
+	default:
+		log.Fatalf("unknown -memory %q", *memory)
+	}
 	cfg := simConfig{
-		Params: p, Policy: pol, Slots: *slots, Ctx: *ctx, BlockSize: *kvBlock, Split: *split, Verify: *verify, Rate: *rate,
+		Params: p, Policy: pol, Memory: mem, Watermark: *watermark, MaxTokensCap: *capTokens, Slots: *slots, Ctx: *ctx, BlockSize: *kvBlock, Split: *split, Verify: *verify, Rate: *rate,
 		Requests: *requests, PromptTokens: *promptTok, OutMin: *outMin, OutMax: *outMax,
 		Warmup: *warmup, Seed: *seed,
 	}
@@ -168,15 +194,22 @@ func simulate(cfg simConfig) (simResult, error) {
 		return simResult{}, fmt.Errorf("need slots >= 1, kv-block >= 1, ctx >= kv-block")
 	}
 	scfg := sched.Config{
-		Slots: cfg.Slots, Policy: cfg.Policy, Verify: cfg.Verify,
+		Slots: cfg.Slots, Policy: cfg.Policy, Memory: cfg.Memory, Watermark: cfg.Watermark, Verify: cfg.Verify,
 		BlockSize: cfg.BlockSize, Blocks: cfg.Ctx / cfg.BlockSize, SeqCap: cfg.Ctx,
 	}
 	if cfg.Split {
 		scfg.SeqCap = cfg.Ctx / cfg.Slots // what llama.cpp gives each sequence of a split cache
 	}
-	if cfg.PromptTokens+cfg.OutMax > scfg.Capacity() {
-		return simResult{}, fmt.Errorf("prompt %d + out-max %d exceeds KV capacity %d per request",
-			cfg.PromptTokens, cfg.OutMax, scfg.Capacity())
+	declared := cfg.OutMax // the most max_tokens any request declares
+	if cfg.MaxTokensCap > 0 {
+		if cfg.MaxTokensCap < cfg.OutMax {
+			return simResult{}, fmt.Errorf("-max-tokens-cap %d < out-max %d: requests would hit the cap before EOS", cfg.MaxTokensCap, cfg.OutMax)
+		}
+		declared = cfg.MaxTokensCap
+	}
+	if cfg.PromptTokens+declared > scfg.Capacity() {
+		return simResult{}, fmt.Errorf("prompt %d + max_tokens %d exceeds KV capacity %d per request",
+			cfg.PromptTokens, declared, scfg.Capacity())
 	}
 	if cfg.OutMin < 1 || cfg.OutMin > cfg.OutMax {
 		return simResult{}, fmt.Errorf("need 1 <= out-min <= out-max, got %d..%d", cfg.OutMin, cfg.OutMax)
@@ -193,7 +226,11 @@ func simulate(cfg simConfig) (simResult, error) {
 			return simResult{}, fmt.Errorf("%w — or pass -split to model a split cache", err)
 		}
 	}
-	s, err := sched.New(be, vclk, scfg)
+	var engineBe engine.Backend = be
+	if cfg.MaxTokensCap > 0 {
+		engineBe = &eosBackend{Backend: be, prompt: cfg.PromptTokens, want: map[engine.SeqID]int{}, got: map[engine.SeqID]int{}}
+	}
+	s, err := sched.New(engineBe, vclk, scfg)
 	if err != nil {
 		return simResult{}, err
 	}
@@ -216,6 +253,13 @@ func simulate(cfg simConfig) (simResult, error) {
 
 	submit := func(a arrival) error {
 		r := &sched.Request{Tokens: prompt, MaxTokens: a.maxTokens}
+		if cfg.MaxTokensCap > 0 {
+			// The scheduler sees only the cap; the length rides in the prompt,
+			// where eosBackend reads it. Nothing above the engine can know it —
+			// which is the whole problem worst-case reservation has.
+			r.Tokens = append([]int32{int32(a.maxTokens)}, prompt[1:]...)
+			r.MaxTokens = cfg.MaxTokensCap
+		}
 		if a.recorded {
 			// Stamped with the SCHEDULED arrival, not "now": if a 2s prefill tick
 			// was running when this request arrived, that 2s is queue wait it
@@ -237,6 +281,7 @@ func simulate(cfg simConfig) (simResult, error) {
 	// (the first tick boundary at or past the warmup) and ends.
 	measureFrom := start.Add(cfg.Warmup)
 	var base sched.Occupancy
+	var basePre sched.Preemption
 	based := false
 
 	// 2. The event loop. Arrivals are only handed over BETWEEN ticks — exactly
@@ -246,7 +291,7 @@ func simulate(cfg simConfig) (simResult, error) {
 	for {
 		now := vclk.Now()
 		if !based && !now.Before(measureFrom) {
-			base, based = s.Occupancy(), true
+			base, basePre, based = s.Occupancy(), s.Preemption(), true
 		}
 		for next < len(arrivals) && !arrivals[next].at.After(now) {
 			if err := submit(arrivals[next]); err != nil {
@@ -270,6 +315,8 @@ func simulate(cfg simConfig) (simResult, error) {
 	snap := reg.Snapshot()
 	res := simResult{
 		Policy:    cfg.Policy.String(),
+		Memory:    cfg.Memory.String(),
+		Cap:       cfg.MaxTokensCap,
 		Rate:      cfg.Rate,
 		Slots:     cfg.Slots,
 		Recorded:  recorded,
@@ -294,6 +341,12 @@ func simulate(cfg simConfig) (simResult, error) {
 		}
 		res.ReservedPct = 100 * reserved / occ.Seconds / poolTokens
 		res.WrittenPct = 100 * occ.Written / occ.Seconds / poolTokens
+
+		pre := s.Preemption().Sub(basePre)
+		if recorded > 0 {
+			res.PreemptPer1k = 1000 * float64(pre.Preempted) / float64(recorded)
+		}
+		res.RecomputePct = 100 * pre.RecomputeTime.Seconds() / occ.Seconds
 	}
 	return res, nil
 }
@@ -301,6 +354,9 @@ func simulate(cfg simConfig) (simResult, error) {
 func report(r simResult, wall time.Duration) {
 	fmt.Printf("policy=%s slots=%d rate=%.2f req/s  recorded=%d requests, %d tokens\n",
 		r.Policy, r.Slots, r.Rate, r.Recorded, r.Tokens)
+	if r.Cap > 0 {
+		fmt.Printf("max_tokens declared: %d (requests stop at their drawn length by EOS)\n", r.Cap)
+	}
 	fmt.Printf("simulated time: %v   wall: %v   (speedup ~%.0fx)\n",
 		r.SimTime.Round(time.Second), wall.Round(time.Millisecond), float64(r.SimTime)/float64(wall))
 	fmt.Printf("throughput: %.1f tokens/s\n", r.Throughput)
@@ -313,8 +369,12 @@ func report(r simResult, wall time.Duration) {
 	pr(" prefill", r.Prefill)
 	pr("itl", r.ITL)
 	pr("e2e", r.E2E)
-	fmt.Printf("memory: %.2f requests in flight on average; pool %.1f%% reserved, %.1f%% written\n",
-		r.MeanActive, r.ReservedPct, r.WrittenPct)
+	fmt.Printf("memory (%s): %.2f requests in flight on average; pool %.1f%% reserved, %.1f%% written\n",
+		r.Memory, r.MeanActive, r.ReservedPct, r.WrittenPct)
+	if r.Memory == sched.OnDemand.String() {
+		fmt.Printf("preemption: %.1f per 1000 requests; recompute took %.1f%% of engine time\n",
+			r.PreemptPer1k, r.RecomputePct)
+	}
 	if r.E2E.Saturated > 0 {
 		fmt.Printf("SATURATED: %d requests exceeded the 60s histogram ceiling — offered load is past capacity,\n"+
 			"the queue grows without bound, and the tail numbers above are clamped, not measured.\n", r.E2E.Saturated)
@@ -326,13 +386,46 @@ func report(r simResult, wall time.Duration) {
 // because that is where the histogram stops, not where latency stopped.
 const csvHeaderLine = "policy,slots,rate,recorded,throughput_tps," +
 	"ttft_p50_ms,ttft_p99_ms,qwait_p50_ms,qwait_p99_ms,prefill_p99_ms,itl_p50_ms,itl_p99_ms,e2e_p99_ms,saturated," +
-	"mean_active,kv_reserved_pct,kv_written_pct"
+	"mean_active,kv_reserved_pct,kv_written_pct," +
+	"memory,max_tokens_cap,preempt_per_1k,recompute_pct"
 
 func csvRow(r simResult) string {
 	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-	return fmt.Sprintf("%s,%d,%.3f,%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.1f,%.1f",
+	return fmt.Sprintf("%s,%d,%.3f,%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.1f,%.1f,%s,%d,%.1f,%.1f",
 		r.Policy, r.Slots, r.Rate, r.Recorded, r.Throughput,
 		ms(r.TTFT.P50), ms(r.TTFT.P99), ms(r.QueueWait.P50), ms(r.QueueWait.P99),
 		ms(r.Prefill.P99), ms(r.ITL.P50), ms(r.ITL.P99), ms(r.E2E.P99), r.E2E.Saturated,
-		r.MeanActive, r.ReservedPct, r.WrittenPct)
+		r.MeanActive, r.ReservedPct, r.WrittenPct,
+		r.Memory, r.Cap, r.PreemptPer1k, r.RecomputePct)
+}
+
+// eosBackend is the simulator's stand-in for a model that stops on its own.
+// It ends each request at the length the workload drew for it — carried in
+// the first prompt token — by marking that token Finished, exactly as the
+// real engine reports EOS. Only the sim knows the lengths; the scheduler sees
+// a cap and an EOS, as it would in production.
+type eosBackend struct {
+	engine.Backend
+	prompt    int                  // prompt length: what a recompute's prefill holds beyond is output
+	want, got map[engine.SeqID]int // drawn length, tokens produced, per sequence
+}
+
+func (b *eosBackend) Prefill(seq engine.SeqID, tokens []int32, startPos int32) error {
+	if err := b.Backend.Prefill(seq, tokens, startPos); err != nil {
+		return err
+	}
+	b.want[seq] = int(tokens[0])
+	b.got[seq] = len(tokens) - b.prompt // a recompute carries the output so far
+	return nil
+}
+
+func (b *eosBackend) Step(active []engine.SeqID) (engine.StepResult, error) {
+	res, err := b.Backend.Step(active)
+	for i := range res.Tokens {
+		t := &res.Tokens[i]
+		if b.got[t.Seq]++; b.got[t.Seq] >= b.want[t.Seq] {
+			t.Finished = true
+		}
+	}
+	return res, err
 }

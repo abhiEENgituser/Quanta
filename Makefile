@@ -1,4 +1,4 @@
-.PHONY: build test shim clean lint-clock bench-single calibrate validate sim-sweep bench-policies
+.PHONY: build test shim clean lint-clock bench-single calibrate validate sim-sweep bench-policies bench-preempt
 
 # Real-engine spot check of the sim sweep: static vs continuous at 3 rates on
 # the real shim, then quanta-sim on the SAME workload (shared generator) for
@@ -7,6 +7,13 @@
 bench-policies:
 	systemd-inhibit --what=sleep:idle --why="quanta policy bench" \
 	  ./bench/configs/bench_policies.sh
+
+# Preemption by recompute on the real engine: reserve vs on-demand memory in a
+# clamped pool, -verify on (bookkeeping checked against llama.cpp every tick),
+# beside quanta-sim on the same workload. Exits nonzero on drift. ~20 minutes.
+bench-preempt:
+	systemd-inhibit --what=sleep:idle --why="quanta preemption bench" \
+	  ./bench/configs/bench_preempt.sh
 
 # Static vs continuous across arrival rates, in the simulator. No inhibit, no
 # pinning: virtual time can't be corrupted by a suspend or a busy core, and

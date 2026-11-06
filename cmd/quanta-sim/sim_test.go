@@ -150,3 +150,85 @@ func TestUnifiedPoolFitsMoreThanSplitSlots(t *testing.T) {
 		sp.MeanActive, sp.Throughput, sp.ReservedPct, sp.WrittenPct,
 		un.MeanActive, un.Throughput, un.ReservedPct, un.WrittenPct)
 }
+
+// On-demand memory never reads max_tokens — only what has been written — so
+// a cap the request will never reach changes nothing. Byte-identical results,
+// not just similar ones: the check that the cap leaks into no decision.
+func TestOnDemandIgnoresTheCap(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Split, cfg.Slots, cfg.Memory, cfg.Rate, cfg.Requests = false, 8, sched.OnDemand, 0.35, 400
+	exact, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxTokensCap = 512
+	capped, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capped.Cap = 0
+	if !reflect.DeepEqual(exact, capped) {
+		t.Fatalf("a cap above every request's length changed an on-demand run:\n%+v\n%+v", exact, capped)
+	}
+}
+
+// The step 5 claim. Real clients send a cap, not their answer's length, so
+// worst-case reservation holds prompt + cap for every request. In a 1024-token
+// pool with a 512-token cap that is ONE request at a time, and a load the
+// engine can carry saturates. On-demand holds what is written and serves it.
+func TestOnDemandServesWhatReservationCannot(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Split, cfg.Slots, cfg.Ctx, cfg.Rate, cfg.MaxTokensCap = false, 8, 1024, 0.25, 512
+	res, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Memory, cfg.Watermark = sched.OnDemand, 16
+	od, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.MeanActive > 1.01 || res.E2E.Saturated == 0 {
+		t.Errorf("reserve: %.2f in flight, %d saturated — want 1 at a time, and the queue running away",
+			res.MeanActive, res.E2E.Saturated)
+	}
+	if od.E2E.Saturated > 0 || od.MeanActive < 2 {
+		t.Errorf("on-demand: %.2f in flight, %d saturated — want the load served", od.MeanActive, od.E2E.Saturated)
+	}
+	t.Logf("reserve: %.2f in flight, %.1f tok/s, %d saturated | on-demand w16: %.2f in flight, %.1f tok/s, ttft p99 %v, %.0f preemptions/1k",
+		res.MeanActive, res.Throughput, res.E2E.Saturated, od.MeanActive, od.Throughput, od.TTFT.P99, od.PreemptPer1k)
+}
+
+// The cost side. With no headroom, every admission fills the pool, and the
+// batch's next block boundaries preempt it again: recompute eats a quarter of
+// the engine and throughput falls below reservation's. A watermark — blocks
+// admission leaves free for the batch to grow into — is what makes on-demand
+// pay off at all under pressure.
+func TestWatermarkCutsRecomputeThrash(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Split, cfg.Slots, cfg.Ctx, cfg.Rate, cfg.Requests = false, 8, 1024, 0.35, 600
+	res, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Memory = sched.OnDemand
+	bare, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Watermark = 16
+	wm, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bare.Throughput >= res.Throughput || bare.RecomputePct < 10 {
+		t.Errorf("no watermark: %.1f tok/s vs reserve %.1f, recompute %.1f%% — want thrash to cost throughput",
+			bare.Throughput, res.Throughput, bare.RecomputePct)
+	}
+	if wm.PreemptPer1k*4 > bare.PreemptPer1k || wm.Throughput <= bare.Throughput {
+		t.Errorf("watermark 16: %.0f preemptions/1k, %.1f tok/s vs %.0f, %.1f without — want far fewer, and faster",
+			wm.PreemptPer1k, wm.Throughput, bare.PreemptPer1k, bare.Throughput)
+	}
+	t.Logf("reserve %.1f tok/s | on-demand: w0 %.1f tok/s, %.0f/1k, recompute %.1f%% | w16 %.1f tok/s, %.0f/1k, recompute %.1f%%",
+		res.Throughput, bare.Throughput, bare.PreemptPer1k, bare.RecomputePct, wm.Throughput, wm.PreemptPer1k, wm.RecomputePct)
+}

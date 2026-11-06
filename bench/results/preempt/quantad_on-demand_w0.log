@@ -1,0 +1,1 @@
+2026/11/06 16:43:02 quantad: engine=shim policy=continuous slots=8 kv=unified 64x16 seq_cap=1024 memory=on-demand watermark=0 verify=true, serving http://127.0.0.1:8089

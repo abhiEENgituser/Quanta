@@ -49,6 +49,32 @@ func (p Policy) String() string {
 	return "continuous"
 }
 
+// Memory decides how much of the pool a request holds, and from when.
+type Memory int
+
+const (
+	// Reserve: admit only when the request's whole worst case — prompt +
+	// MaxTokens — is free, and hold all of it for the request's life. Nothing
+	// can run out mid-decode, so nothing is ever preempted. The price is pool
+	// held for output not written yet, and never written at all when a request
+	// stops at EOS short of its cap.
+	Reserve Memory = iota
+	// OnDemand: admit on what the request holds after its first step, and grow
+	// one block at a time as output is written. When a running request needs a
+	// block and none is free, the most recently admitted request is preempted:
+	// its KV is dropped and it goes back to the head of the queue, to be
+	// RECOMPUTED — prompt and output so far prefilled again — once memory
+	// allows. vLLM's default policy.
+	OnDemand
+)
+
+func (m Memory) String() string {
+	if m == OnDemand {
+		return "on-demand"
+	}
+	return "reserve"
+}
+
 // Request is one unit of work handed to the scheduler. Tokens are already
 // tokenized: admission decisions need the token count before any KV memory is
 // committed, so tokenization happens at the edge (the API layer), not here.
@@ -78,6 +104,12 @@ type Config struct {
 	// a unified KV cache it is only a concurrency cap; memory is the pool's.
 	Slots  int
 	Policy Policy
+	Memory Memory // the zero value, Reserve, is step 3's behaviour
+
+	// Watermark is how many blocks admission must leave free (OnDemand): room
+	// for the running batch to grow into, so a new admission is not preempted
+	// again a few steps after its prefill. 0 admits into the last free block.
+	Watermark int
 
 	// The KV pool, as the kv package accounts for it: Blocks blocks of
 	// BlockSize tokens, at most the engine's n_ctx.
@@ -105,10 +137,15 @@ func (c Config) Capacity() int { return min(c.SeqCap, c.Blocks*c.BlockSize) }
 // request down with it.
 var ErrTooLong = errors.New("sched: prompt + max_tokens exceeds KV capacity")
 
+// active is one request's scheduling state. It outlives an admission: a
+// preempted request goes back to the queue carrying its output, because that
+// output is what a recompute has to prefill again.
 type active struct {
 	req      *Request
-	seq      engine.SeqID
+	seq      engine.SeqID // the engine lane, valid only while admitted
 	produced int
+	out      []int32 // ids of the tokens produced so far, in order
+	admitted bool    // admitted at least once: queue wait is measured once
 }
 
 // written is how many KV positions the engine holds for this sequence: the
@@ -124,14 +161,33 @@ type Scheduler struct {
 	cfg Config
 	kv  *kv.Manager
 
-	queue    []*Request
+	queue    []*active // waiting, in FCFS order; preempted requests rejoin at the head
 	activeBy map[engine.SeqID]*active
 	order    []engine.SeqID // active set in admission order, for stable stepping
 	freeSeqs []engine.SeqID // LIFO pool of slot ids, 0..Slots-1
 
 	occ   Occupancy // integrated up to occAt
 	occAt time.Time
+	pre   Preemption
 }
+
+// Preemption counts what OnDemand pays for its memory: requests thrown out
+// mid-generation, and the prefill work done a second time to bring them back.
+// Monotonic counters; subtract two snapshots for a window.
+type Preemption struct {
+	Preempted        int           // requests evicted mid-generation
+	Recomputes       int           // re-admissions of a preempted request
+	RecomputedTokens int           // tokens prefilled again: prompt + output so far, per recompute
+	RecomputeTime    time.Duration // engine time those prefills took
+}
+
+func (p Preemption) Sub(b Preemption) Preemption {
+	return Preemption{p.Preempted - b.Preempted, p.Recomputes - b.Recomputes,
+		p.RecomputedTokens - b.RecomputedTokens, p.RecomputeTime - b.RecomputeTime}
+}
+
+// Preemption returns the counters so far.
+func (s *Scheduler) Preemption() Preemption { return s.pre }
 
 // Occupancy is concurrency and memory integrated over time: each quantity
 // multiplied by the seconds it held. Divide by Seconds for a time-weighted
@@ -218,7 +274,7 @@ func (s *Scheduler) Submit(r *Request) error {
 		return fmt.Errorf("%w: %d prompt + %d max_tokens = %d > %d",
 			ErrTooLong, len(r.Tokens), r.MaxTokens, need, s.cfg.Capacity())
 	}
-	s.queue = append(s.queue, r)
+	s.queue = append(s.queue, &active{req: r, seq: -1})
 	return nil
 }
 
@@ -235,11 +291,22 @@ func (s *Scheduler) KVStats() kv.Stats { return s.kv.Stats() }
 // whether to block, sleep, or exit.
 //
 // Order within a tick: cancellations first (never spend a step on a corpse),
-// then admission (policy), then one decode pass, then completions. One Step
-// call per tick, exactly — the tick IS the iteration in iteration-level
-// scheduling.
+// then — OnDemand only — memory for the running requests' next token, then
+// admission (policy), then one decode pass, then completions. One Step call
+// per tick, exactly — the tick IS the iteration in iteration-level scheduling.
+//
+// Growth comes BEFORE admission on purpose: running requests get first claim
+// on free blocks, and admission only spends what is left. The other order
+// admits a request (a full prefill, ~1s here) into memory the batch needs in
+// the same tick, then preempts it straight back out — the prefill wasted.
 func (s *Scheduler) Tick() (bool, error) {
 	s.reapCancelled()
+	if s.cfg.Memory == OnDemand {
+		if err := s.grow(); err != nil {
+			s.failAll(err)
+			return true, err
+		}
+	}
 	s.admit()
 
 	if len(s.order) == 0 {
@@ -249,9 +316,12 @@ func (s *Scheduler) Tick() (bool, error) {
 	res, err := s.be.Step(s.order)
 	if err != nil {
 		// A failed step leaves engine state unknowable for everyone in the
-		// batch. Phase 4 refines this (decode_rc 1 = memory pressure becomes
-		// a preemption signal); for now every active request fails loudly,
-		// and the error propagates to the driver.
+		// batch, so every active request fails loudly. That includes
+		// ErrNoKVSlot: llama.cpp places tokens in ANY free cells
+		// (find_slot(ubatch, cont=false)) and the pool accounted here is at
+		// most n_ctx, so the engine cannot run out before the block manager
+		// does. If it ever does, the accounting is wrong — a bug to surface,
+		// not memory pressure to absorb by preempting.
 		s.failAll(err)
 		return true, fmt.Errorf("sched: step: %w", err)
 	}
@@ -264,6 +334,7 @@ func (s *Scheduler) Tick() (bool, error) {
 			continue // engine returned a token for a sequence we dropped this tick
 		}
 		a.produced++
+		a.out = append(a.out, tok.ID)
 		if a.req.M != nil {
 			a.req.M.MarkToken(now)
 		}
@@ -298,7 +369,8 @@ func (s *Scheduler) Tick() (bool, error) {
 // behind it is admitted, even a smaller request that would. Skipping ahead
 // would use memory better and starve large requests indefinitely under
 // load. It cannot deadlock: Submit guarantees every request fits an empty
-// pool, and the pool empties as active requests finish.
+// pool, and the pool empties as active requests finish. A preempted request
+// rejoins at the head, so it is the next one in, ahead of later arrivals.
 func (s *Scheduler) admit() {
 	if s.cfg.Policy == Static && len(s.activeBy) > 0 {
 		return // static: the next batch loads only when the engine is empty
@@ -311,18 +383,27 @@ func (s *Scheduler) admit() {
 	}
 }
 
-// fits: the request's whole worst case — prompt + MaxTokens — is free in the
-// pool right now. Reserving the worst case up front means a running request
-// can never run out of memory mid-decode, so nothing ever has to be
-// preempted; the price is pool held for output that may never be generated.
-func (s *Scheduler) fits(r *Request) bool {
+// need is the reservation an admission takes.
+//
+//	Reserve:  the whole worst case, prompt + MaxTokens, held for life
+//	OnDemand: what the request holds once this tick's step is written — the
+//	          prompt, any output being recomputed, and one more token
+func (s *Scheduler) need(a *active) int {
+	if s.cfg.Memory == OnDemand {
+		return a.written() + 1
+	}
+	return len(a.req.Tokens) + a.req.MaxTokens
+}
+
+func (s *Scheduler) fits(a *active) bool {
 	seq := s.freeSeqs[len(s.freeSeqs)-1] // the id admitOne will take
-	return s.kv.Needed(seq, len(r.Tokens)+r.MaxTokens) <= s.kv.Free()
+	return s.kv.Needed(seq, s.need(a))+s.cfg.Watermark <= s.kv.Free()
 }
 
 func (s *Scheduler) admitOne() {
-	r := s.queue[0]
+	a := s.queue[0]
 	s.queue = s.queue[1:]
+	r := a.req
 
 	if r.Cancelled != nil && r.Cancelled() {
 		done(r, "cancelled")
@@ -334,15 +415,16 @@ func (s *Scheduler) admitOne() {
 
 	// fits() checked exactly this, so a failure here is a bookkeeping bug.
 	s.advance()
-	if err := s.kv.Reserve(seq, len(r.Tokens)+r.MaxTokens); err != nil {
+	if err := s.kv.Reserve(seq, s.need(a)); err != nil {
 		s.freeSeqs = append(s.freeSeqs, seq)
 		done(r, "error")
 		return
 	}
 
-	if r.M != nil {
+	if r.M != nil && !a.admitted {
 		r.M.MarkAdmitted(s.clk.Now())
 	}
+	a.admitted = true
 
 	// Defensive evict: sequence slots are reused, and engine state outlives
 	// everything (a lesson with a decode_rc -1 scar). An empty evict is cheap.
@@ -353,7 +435,19 @@ func (s *Scheduler) admitOne() {
 		done(r, "error")
 		return
 	}
-	err := s.be.Prefill(seq, r.Tokens, 0)
+
+	// A preempted request comes back by recompute: its prompt and every token
+	// it produced, prefilled in one pass. Its positions are exactly the lost
+	// ones, so the next step emits the token the preemption interrupted. Its
+	// VALUES are not bit-exact: one batched prefill and many one-token decodes
+	// round differently, and on the real model a greedy near-tie later in the
+	// text can flip (TestRecomputeIsSameModelNotSameBits, docs/memory.md).
+	tokens := r.Tokens
+	if a.produced > 0 {
+		tokens = append(r.Tokens[:len(r.Tokens):len(r.Tokens)], a.out...)
+	}
+	start := s.clk.Now()
+	err := s.be.Prefill(seq, tokens, 0)
 	s.advance() // the prefill's duration: reserved, nothing written yet
 	if err != nil {
 		s.kv.Release(seq)
@@ -361,21 +455,83 @@ func (s *Scheduler) admitOne() {
 		done(r, "error")
 		return
 	}
+	if a.produced > 0 {
+		s.pre.Recomputes++
+		s.pre.RecomputedTokens += len(tokens)
+		s.pre.RecomputeTime += s.clk.Now().Sub(start)
+	}
 
-	a := &active{req: r, seq: seq}
+	a.seq = seq
 	s.activeBy[seq] = a
 	s.order = append(s.order, seq)
+}
+
+// grow gives every running request room for the token its next step writes,
+// oldest first. Under OnDemand this is the only place memory is taken
+// mid-life — at most one block per request per tick, when its output crosses
+// a block boundary.
+//
+// When the pool cannot cover it, the victim is the most recently admitted
+// request, possibly the one asking. Under FCFS that is also the latest
+// arrival, and the one with the least progress to lose. Oldest-first growth
+// with newest-first eviction is also the progress guarantee: the oldest
+// request is never a victim while anyone else runs, and alone it always fits
+// (Submit checked prompt + MaxTokens against the pool), so it always finishes.
+func (s *Scheduler) grow() error {
+next:
+	for i := 0; i < len(s.order); i++ {
+		seq := s.order[i]
+		a := s.activeBy[seq]
+		for s.kv.Needed(seq, a.written()+1) > s.kv.Free() {
+			victim := s.activeBy[s.order[len(s.order)-1]]
+			s.preempt(victim)
+			if victim == a {
+				continue next // it was the newest: nobody after it is left to grow
+			}
+		}
+		s.advance()
+		if err := s.kv.Reserve(seq, a.written()+1); err != nil {
+			return fmt.Errorf("sched: grow: %w", err) // Needed said it fits: a bookkeeping bug
+		}
+	}
+	return nil
+}
+
+// preempt throws a running request out of the engine and back to the head of
+// the queue. Its KV is gone — that is what frees the blocks — but its output
+// stays with it, so a recompute can rebuild exactly what was dropped.
+func (s *Scheduler) preempt(a *active) {
+	_, _ = s.be.Evict(a.seq, 0, -1)
+	s.advance()
+	s.release(a)
+	s.pre.Preempted++
+	s.queue = append([]*active{a}, s.queue...)
+}
+
+// release returns a's blocks and its sequence id, and takes it out of the
+// active set. The engine side (Evict) is the caller's.
+func (s *Scheduler) release(a *active) {
+	s.kv.Release(a.seq)
+	delete(s.activeBy, a.seq)
+	for i, seq := range s.order {
+		if seq == a.seq {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			break
+		}
+	}
+	s.freeSeqs = append(s.freeSeqs, a.seq)
+	a.seq = -1
 }
 
 func (s *Scheduler) reapCancelled() {
 	// Queued cancellations: drop before they cost a slot.
 	kept := s.queue[:0]
-	for _, r := range s.queue {
-		if r.Cancelled != nil && r.Cancelled() {
-			done(r, "cancelled")
+	for _, a := range s.queue {
+		if a.req.Cancelled != nil && a.req.Cancelled() {
+			done(a.req, "cancelled")
 			continue
 		}
-		kept = append(kept, r)
+		kept = append(kept, a)
 	}
 	s.queue = kept
 
@@ -392,15 +548,7 @@ func (s *Scheduler) reapCancelled() {
 func (s *Scheduler) finish(a *active, reason string) {
 	_, _ = s.be.Evict(a.seq, 0, -1) // a leaked slot is leaked KV
 	s.advance()
-	s.kv.Release(a.seq)
-	delete(s.activeBy, a.seq)
-	for i, seq := range s.order {
-		if seq == a.seq {
-			s.order = append(s.order[:i], s.order[i+1:]...)
-			break
-		}
-	}
-	s.freeSeqs = append(s.freeSeqs, a.seq)
+	s.release(a)
 	if a.req.M != nil {
 		a.req.M.Finish(s.clk.Now())
 	}
@@ -418,7 +566,8 @@ func (s *Scheduler) failAll(err error) {
 //
 //  1. the block manager's own invariants hold (kv.Check)
 //  2. every active sequence holds exactly [0, written) in the engine, and
-//     written never exceeds its reservation
+//     written never exceeds its reservation — under OnDemand, equals it: a
+//     reservation there is taken one token ahead and spent by the step
 //  3. every free sequence id is empty in the engine and owns no blocks — a
 //     leaked sequence is leaked memory nobody will ever free
 //
@@ -433,6 +582,8 @@ func (s *Scheduler) verify() error {
 		w := a.written()
 		if r := s.kv.Tokens(seq); w > r {
 			return fmt.Errorf("sched: verify: seq %d wrote %d tokens past its reservation of %d", seq, w, r)
+		} else if s.cfg.Memory == OnDemand && w != r {
+			return fmt.Errorf("sched: verify: seq %d holds a reservation of %d for %d written (on-demand)", seq, r, w)
 		}
 		lo, hi, err := s.be.PosRange(seq)
 		if err != nil {
