@@ -708,3 +708,30 @@ func TestPrefixCacheUnderPressure(t *testing.T) {
 	}
 	t.Logf("prefix %+v | preemption %+v", p, pre)
 }
+
+// A holder starts with a whole prompt — nobody knows yet how much of it
+// others share — and the first hit trims it to what was shared. The request
+// that hit then keeps nothing new: the holder already has its prefix.
+//
+// 14-token prompts: 8 group tokens + 6 own, so 3 hashed blocks, the third own.
+func TestHitTrimsHolderToTheSharedPrefix(t *testing.T) {
+	long := func(own int32) []int32 {
+		p := groupPrompt(1, own)[:8]
+		return append(p, own, own+1, own+2, own+3, own+4, own+5)
+	}
+	e := newPrefixEnv(t, Config{Slots: 1, Policy: Continuous, Holders: 1})
+	e.submitPrompt(t, "a", long(50), 1, nil)
+	e.run(t, 10)
+	if st := e.s.KVStats(); st.Used != 3 {
+		t.Fatalf("after a: holder holds %d blocks, want its whole prompt's 3", st.Used)
+	}
+	e.submitPrompt(t, "b", long(60), 1, nil)
+	e.run(t, 10)
+	p := e.s.Prefix()
+	if p.Hits != 1 || p.HitTokens != 8 || p.Trimmed != 1 || p.Retained != 1 {
+		t.Fatalf("prefix %+v — want b to hit 8 tokens, the holder trimmed by 1 block, b retaining nothing", p)
+	}
+	if st := e.s.KVStats(); st.Used != 2 {
+		t.Fatalf("after b: %d blocks held, want only the 2 shared ones", st.Used)
+	}
+}

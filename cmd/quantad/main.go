@@ -46,6 +46,8 @@ func main() {
 		policyName = flag.String("policy", "continuous", "admission policy: static | continuous")
 		memoryName = flag.String("memory", "reserve", "KV memory: reserve (worst case up front) | on-demand (grow, preempt by recompute)")
 		watermark  = flag.Int("watermark", 0, "on-demand: blocks admission leaves free for the running batch to grow into")
+		pfxCache   = flag.Bool("prefix-cache", false, "share KV for identical prompt prefixes (needs a unified shim, -U)")
+		holders    = flag.Int("holders", 0, "spare sequences keeping finished prompts' prefixes cached; the shim needs -q slots+holders")
 		verify     = flag.Bool("verify", false, "check KV bookkeeping against the engine every tick (one extra call per slot)")
 	)
 	flag.Parse()
@@ -73,6 +75,7 @@ func main() {
 	}
 	cfg := sched.Config{
 		Slots: *slots, Policy: policy, Memory: memory, Watermark: *watermark, Verify: *verify,
+		PrefixCache: *pfxCache, Holders: *holders,
 		BlockSize: *kvBlock, Blocks: *maxContext / *kvBlock, // a partial last block is not promised
 		SeqCap: *maxContext, // unified semantics; a split shim lowers it below
 	}
@@ -89,13 +92,16 @@ func main() {
 		if err != nil {
 			log.Fatalf("quantad: %v (is the shim running?)", err)
 		}
-		info, err := checkEngine(c, *slots, *maxContext)
+		info, err := checkEngine(c, *slots+*holders, *maxContext)
 		if err != nil {
 			log.Fatalf("quantad: %v", err)
 		}
 		cfg.SeqCap = info.NCtxSeq
 		if !info.Unified {
 			mode = "split"
+			if *pfxCache {
+				log.Fatalf("quantad: -prefix-cache needs a unified shim (-U): a cache hit is seq_cp")
+			}
 		}
 		be = c
 	case "mock":
@@ -124,25 +130,26 @@ func main() {
 	reg := metrics.NewRegistry()
 	srv := api.New(be, drv, reg, time.Now, api.Config{MaxTokens: *maxTokens, SeqCap: cfg.Capacity()})
 
-	log.Printf("quantad: engine=%s policy=%s slots=%d kv=%s %dx%d seq_cap=%d memory=%s watermark=%d verify=%v, serving http://%s",
-		*engineKind, policy, *slots, mode, cfg.Blocks, cfg.BlockSize, cfg.Capacity(), memory, *watermark, *verify, *listen)
+	log.Printf("quantad: engine=%s policy=%s slots=%d kv=%s %dx%d seq_cap=%d memory=%s watermark=%d prefix_cache=%v holders=%d verify=%v, serving http://%s",
+		*engineKind, policy, *slots, mode, cfg.Blocks, cfg.BlockSize, cfg.Capacity(), memory, *watermark, *pfxCache, *holders, *verify, *listen)
 	log.Fatal(http.ListenAndServe(*listen, srv.Routes()))
 }
 
 // checkEngine makes quantad's view of the engine match the engine, at startup.
-// -slots must equal the shim's -q EXACTLY: too many, and admissions into seq
+// -slots (+ -holders, the prefix cache's spare sequences) must equal the
+// shim's -q EXACTLY: too many, and admissions into seq
 // ids the shim refuses all fail; too few, and in a split cache the per-seq cap
 // comes from the wrong divisor, so requests the shim cannot hold fail
 // mid-generation, taking the whole batch with them. And the pool quantad
 // accounts for must exist: promising memory llama.cpp does not have turns
 // every admission decision into a guess.
-func checkEngine(c *shim.Client, slots, pool int) (shim.Info, error) {
+func checkEngine(c *shim.Client, seqs, pool int) (shim.Info, error) {
 	info, err := c.Info()
 	if err != nil {
 		return info, fmt.Errorf("shim info: %w (shim older than Phase 4? rebuild it)", err)
 	}
-	if info.NSeqMax != slots {
-		return info, fmt.Errorf("shim has %d sequences, -slots is %d: start it with -q %d", info.NSeqMax, slots, slots)
+	if info.NSeqMax != seqs {
+		return info, fmt.Errorf("shim has %d sequences, -slots + -holders is %d: start it with -q %d", info.NSeqMax, seqs, seqs)
 	}
 	if info.NCtx < pool {
 		return info, fmt.Errorf("shim n_ctx %d < -max-context %d: start it with -c %d", info.NCtx, pool, pool)

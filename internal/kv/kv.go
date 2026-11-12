@@ -199,6 +199,31 @@ func (m *Manager) Release(seq engine.SeqID) int {
 	return freed
 }
 
+// Truncate drops seq's blocks past `tokens` (which must be whole blocks it
+// already holds, at least one): the accounting side of evicting a suffix.
+// Blocks nobody else holds are freed. Returns how many were.
+func (m *Manager) Truncate(seq engine.SeqID, tokens int) (int, error) {
+	t, ok := m.tables[seq]
+	if !ok || tokens < m.size || tokens%m.size != 0 || tokens > t.tokens {
+		return 0, fmt.Errorf("kv: truncate seq %d to %d tokens: want whole blocks it holds", seq, tokens)
+	}
+	keep := tokens / m.size
+	freed := 0
+	for i := len(t.blocks) - 1; i >= keep; i-- {
+		b := t.blocks[i]
+		switch m.refs[b]--; m.refs[b] {
+		case 1:
+			m.shared--
+		case 0:
+			m.forget(b)
+			m.free = append(m.free, b)
+			freed++
+		}
+	}
+	t.blocks, t.tokens = t.blocks[:keep], tokens
+	return freed, nil
+}
+
 // forget drops a freed block's cache entry. If another live block holds the
 // same prefix (two requests computed it before either was cached), the entry
 // moves to it rather than vanishing.

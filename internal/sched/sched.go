@@ -160,6 +160,7 @@ type active struct {
 	out      []int32  // ids of the tokens produced so far, in order
 	admitted bool     // admitted at least once: queue wait is measured once
 	hashes   []uint64 // prefix hashes of the prompt's full blocks (PrefixCache)
+	hit      int      // blocks its latest admission forked from the cache
 }
 
 // holder is a spare sequence id keeping one cached prefix alive in the engine.
@@ -205,11 +206,12 @@ type Prefix struct {
 	HitTokens    int // ... served by a fork instead of a prefill
 	Retained     int // finished requests' prefixes handed to a holder
 	Evicted      int // holder prefixes dropped to make room
+	Trimmed      int // holder blocks dropped because a hit showed they are not shared
 }
 
 func (p Prefix) Sub(b Prefix) Prefix {
 	return Prefix{p.Lookups - b.Lookups, p.Hits - b.Hits, p.PromptTokens - b.PromptTokens,
-		p.HitTokens - b.HitTokens, p.Retained - b.Retained, p.Evicted - b.Evicted}
+		p.HitTokens - b.HitTokens, p.Retained - b.Retained, p.Evicted - b.Evicted, p.Trimmed - b.Trimmed}
 }
 
 // Prefix returns the prefix-cache counters so far.
@@ -580,15 +582,11 @@ func (s *Scheduler) admitOne(n int, src engine.SeqID) {
 		s.kv.Register(seq, r.Tokens, a.hashes)
 		s.pfx.Lookups++
 		s.pfx.PromptTokens += len(r.Tokens)
+		a.hit = n
 		if n > 0 {
 			s.pfx.Hits++
 			s.pfx.HitTokens += pos
-			b := s.kv.Table(seq)[n-1]
-			for _, h := range s.holders {
-				if h.busy && s.kv.Holds(h.seq, n-1, b) {
-					s.touch(h)
-				}
-			}
+			s.hitHolders(n, s.kv.Table(seq)[n-1])
 		}
 	}
 
@@ -694,12 +692,39 @@ func (s *Scheduler) finish(a *active, reason string) {
 	done(a.req, reason)
 }
 
+// hitHolders updates every holder that served a hit n blocks deep (they all
+// hold block b at n-1): recently used, and trimmed to the n blocks the hit
+// proved are shared. A holder's prefix starts as a whole prompt, because
+// nobody knows yet how much of it others share; the first hit says.
+func (s *Scheduler) hitHolders(n int, b kv.BlockID) {
+	for _, h := range s.holders {
+		if !h.busy || !s.kv.Holds(h.seq, n-1, b) {
+			continue
+		}
+		s.touch(h)
+		if keep := n * s.cfg.BlockSize; s.kv.Tokens(h.seq) > keep {
+			_, _ = s.be.Evict(h.seq, int32(keep), -1)
+			s.advance()
+			if freed, err := s.kv.Truncate(h.seq, keep); err == nil {
+				s.pfx.Trimmed += freed
+			}
+		}
+	}
+}
+
 // retain hands a finishing request's prompt blocks to a holder, unless
 // someone else (a running request or another holder) already keeps that exact
 // prefix alive. The fork is a metadata copy; the blocks change owner, not
 // place, so retaining costs no memory the request was not already holding.
+//
+// How much: a request that hit the cache keeps only what it hit — the part
+// shown to be shared; its own tail is its alone. A request that missed keeps
+// its whole prompt, since nothing yet says which part others will share.
 func (s *Scheduler) retain(a *active) {
 	n := len(a.hashes)
+	if a.hit > 0 {
+		n = a.hit
+	}
 	if len(s.holders) == 0 || n == 0 {
 		return
 	}

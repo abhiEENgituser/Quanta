@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -363,6 +364,70 @@ func TestRecomputeIsSameModelNotSameBits(t *testing.T) {
 				k, div-k, div+1, ref[div], got[div])
 		}
 	}
+}
+
+// TestPrefixHitTextMatchesUncached is a prefix-cache hit on the real model,
+// with the prompt bench_prefix.sh sends (the canonical prompt x21). Seq 0
+// prefills it whole; seq 1 forks its full blocks (what the scheduler shares)
+// and prefills only the rest. The fork is exact — seq_cp copies cells — but
+// the rest is a shorter prefill than the uncached one, a different kernel
+// shape, so the text can flip at a near-tie as recompute's does. Asserted:
+// the first token (a wrong position or a missing token breaks it). Measured:
+// where, if anywhere, the 20-token texts part. Needs -U and -q 2+.
+func TestPrefixHitTextMatchesUncached(t *testing.T) {
+	c := dialOrSkip(t)
+	const total, block = 20, 16
+	toks, err := c.Tokenize(strings.TrimSpace(strings.Repeat("The capital of France is ", 21)), true)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	run := func(seq engine.SeqID) []int32 {
+		var ids []int32
+		for range total {
+			res, err := c.Step([]engine.SeqID{seq})
+			if err != nil {
+				t.Fatalf("step: %v", err)
+			}
+			ids = append(ids, res.Tokens[0].ID)
+		}
+		return ids
+	}
+	reset(t, c, 0)
+	reset(t, c, 1)
+	if err := c.Prefill(0, toks, 0); err != nil {
+		t.Fatalf("prefill: %v", err)
+	}
+	ref := run(0)
+
+	// The scheduler hashes all but the last prompt token, in whole blocks.
+	n := int32((len(toks) - 1) / block * block)
+	reset(t, c, 0)
+	if err := c.Prefill(0, toks, 0); err != nil {
+		t.Fatalf("prefill: %v", err)
+	}
+	if err := c.Fork(0, 1, n); err != nil {
+		var opErr *OpError
+		if errors.As(err, &opErr) {
+			t.Skipf("shim not started with -U and -q 2+: %v", err)
+		}
+		t.Fatalf("fork: %v", err)
+	}
+	if err := c.Prefill(1, toks[n:], n); err != nil {
+		t.Fatalf("prefill after the hit: %v", err)
+	}
+	got := run(1)
+
+	if got[0] != ref[0] {
+		t.Fatalf("first token after a %d-token hit is %d, want %d — the hit resumed at the wrong place", n, got[0], ref[0])
+	}
+	for i := range ref {
+		if got[i] != ref[i] {
+			t.Logf("%d of %d prompt tokens from cache: texts identical for %d tokens, part at token %d (%d -> %d)",
+				n, len(toks), i, i+1, ref[i], got[i])
+			return
+		}
+	}
+	t.Logf("%d of %d prompt tokens from cache: all %d tokens identical to the uncached run", n, len(toks), total)
 }
 
 // TestFullCacheIsRecoverable: running out of KV cells must be decode_rc 1

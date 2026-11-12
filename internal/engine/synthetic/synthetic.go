@@ -27,6 +27,7 @@ package synthetic
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -39,6 +40,27 @@ type seqState struct {
 	start   int32 // first cached position (0 unless chunked prefill began later)
 	nextPos int32 // next position to be written = tokens currently cached
 	ready   bool  // a token is ready to step: set by Prefill, not by Fork (as in the shim)
+	own     int   // id of the cells this sequence writes itself
+	spans   []span
+}
+
+// span is a run of cells, by who wrote them: positions [from, to) of the
+// cells written under id `origin`. A forked sequence starts with its source's
+// spans — the same cells, as seq_cp tags them — and appends spans of its own.
+// That is all it takes to count cells the way llama.cpp holds them: a cell
+// shared by five sequences is one cell.
+type span struct {
+	origin   int
+	from, to int32
+}
+
+// write records that st wrote positions [from, to) itself.
+func (st *seqState) write(from, to int32) {
+	if n := len(st.spans); n > 0 && st.spans[n-1].origin == st.own && st.spans[n-1].to == from {
+		st.spans[n-1].to = to
+		return
+	}
+	st.spans = append(st.spans, span{st.own, from, to})
 }
 
 // Backend is safe for concurrent use; like the real shim it serves one
@@ -49,8 +71,10 @@ type Backend struct {
 	p       costmodel.Params
 	unified *costmodel.Unified // nil: split pricing
 
-	mu   sync.Mutex
-	seqs map[engine.SeqID]*seqState
+	mu      sync.Mutex
+	seqs    map[engine.SeqID]*seqState
+	origins int  // last cell-origin id handed out
+	forked  bool // any Fork yet: until then every cell has one owner, and cells() is a sum
 }
 
 var _ engine.Backend = (*Backend)(nil)
@@ -78,16 +102,43 @@ func (b *Backend) Cells() int {
 	return b.cells()
 }
 
-// cells is what sets n_kv in a unified cache. Holes are not modelled —
+// cells is what sets n_kv in a unified cache: distinct cells, a forked prefix
+// counted once however many sequences share it. Holes are not modelled —
 // llama.cpp's real n_kv follows the highest occupied cell, which churn can
-// push above the count — and neither is prefix sharing: a forked sequence is
-// counted as owning its prefix. Callers hold mu.
+// push above the count. Callers hold mu.
 func (b *Backend) cells() int {
 	n := 0
+	if !b.forked {
+		for _, st := range b.seqs {
+			n += int(st.nextPos - st.start)
+		}
+		return n
+	}
+	// The union of every sequence's spans, per origin. A handful of sequences
+	// with a few spans each: small enough to merge from scratch per op.
+	by := map[int][]span{}
 	for _, st := range b.seqs {
-		n += int(st.nextPos - st.start)
+		for _, sp := range st.spans {
+			by[sp.origin] = append(by[sp.origin], sp)
+		}
+	}
+	for _, spans := range by {
+		slices.SortFunc(spans, func(x, y span) int { return int(x.from - y.from) })
+		end := int32(-1 << 30)
+		for _, sp := range spans {
+			from := max(sp.from, end)
+			if sp.to > from {
+				n += int(sp.to - from)
+			}
+			end = max(end, sp.to)
+		}
 	}
 	return n
+}
+
+func (b *Backend) newSeq(start int32) *seqState {
+	b.origins++
+	return &seqState{start: start, nextPos: start, own: b.origins}
 }
 
 // Tokenize models token counts, not token identity: one token per
@@ -128,9 +179,10 @@ func (b *Backend) Prefill(seq engine.SeqID, tokens []int32, startPos int32) erro
 		return fmt.Errorf("synthetic: prefill: positions %d.. already occupied (evict first)", startPos)
 	}
 	if !ok {
-		st = &seqState{start: startPos}
+		st = b.newSeq(startPos)
 		b.seqs[seq] = st
 	}
+	st.write(startPos, startPos+int32(len(tokens)))
 	st.nextPos = startPos + int32(len(tokens))
 	st.ready = true
 	cost := b.p.Prefill.At(float64(len(tokens)))
@@ -176,6 +228,7 @@ func (b *Backend) Step(active []engine.SeqID) (engine.StepResult, error) {
 		st := b.seqs[seq]
 		ctx := st.nextPos // tokens cached when this step runs
 		ctxSum += ctx
+		st.write(ctx, ctx+1)
 		st.nextPos++
 
 		// Deterministic fake token: id is the position it landed at. Finished
@@ -236,6 +289,14 @@ func (b *Backend) Evict(seq engine.SeqID, p0, p1 int32) (bool, error) {
 		if p0 < st.nextPos {
 			st.nextPos = p0
 		}
+		kept := st.spans[:0]
+		for _, sp := range st.spans {
+			if sp.from < p0 {
+				sp.to = min(sp.to, p0)
+				kept = append(kept, sp)
+			}
+		}
+		st.spans = kept
 	default:
 		// Interior ranges would leave holes the simple state cannot express;
 		// the real standard KV cache can do it, but nothing in the project
@@ -257,8 +318,9 @@ func (b *Backend) PosRange(seq engine.SeqID) (int32, int32, error) {
 }
 
 // Fork mirrors the shim's rules exactly. It costs no time — a unified cache's
-// seq_cp only updates cell metadata — and shares no memory, because this
-// backend has no pool: KV capacity is the block manager's job, above here.
+// seq_cp only updates cell metadata — and the cells it shares are counted
+// once in n_kv, as llama.cpp holds them. Capacity is still the block
+// manager's job, above here.
 func (b *Backend) Fork(src, dst engine.SeqID, n int32) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -273,7 +335,16 @@ func (b *Backend) Fork(src, dst engine.SeqID, n int32) error {
 	if _, busy := b.seqs[dst]; busy {
 		return fmt.Errorf("synthetic: fork: dst %d not empty (evict first)", dst)
 	}
-	b.seqs[dst] = &seqState{nextPos: n}
+	d := b.newSeq(0)
+	d.nextPos = n
+	for _, sp := range s.spans {
+		if sp.from < n {
+			sp.to = min(sp.to, n)
+			d.spans = append(d.spans, sp)
+		}
+	}
+	b.seqs[dst] = d
+	b.forked = true
 	return nil
 }
 

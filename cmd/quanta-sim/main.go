@@ -50,6 +50,14 @@ type simConfig struct {
 	// the answer's length. 0: max_tokens IS the drawn length (Phase 3's
 	// workload, and quanta-bench's, whose shim runs with EOS ignored).
 	MaxTokensCap int
+
+	// The prefix cache, and a workload that can use it: the first
+	// SharedPrefix tokens of every prompt are one of PrefixGroups system
+	// prompts (request i gets group i % PrefixGroups); the rest are its own.
+	PrefixCache  bool
+	Holders      int
+	SharedPrefix int
+	PrefixGroups int
 	Warmup       time.Duration
 	Seed         uint64
 }
@@ -81,6 +89,14 @@ type simResult struct {
 	// recorded requests, and the share of engine time spent recomputing.
 	PreemptPer1k float64
 	RecomputePct float64
+
+	// The prefix cache, same window: the share of prompt tokens served by a
+	// fork instead of a prefill.
+	PrefixCache  bool
+	Holders      int
+	SharedPrefix int
+	PrefixGroups int
+	HitPct       float64
 }
 
 type arrival struct {
@@ -104,6 +120,10 @@ func main() {
 		rate       = flag.Float64("rate", 0.5, "mean arrival rate, requests/second (Poisson)")
 		requests   = flag.Int("requests", 2000, "requests to simulate")
 		promptTok  = flag.Int("prompt-tokens", 128, "prompt length per request")
+		shared     = flag.Int("shared-prefix", 0, "leading prompt tokens shared by every request of a prefix group (a system prompt)")
+		groups     = flag.Int("prefix-groups", 1, "distinct shared prefixes; request i uses group i % N")
+		pfxCache   = flag.Bool("prefix-cache", false, "share KV for identical prompt prefixes (unified cache only)")
+		holders    = flag.Int("holders", 0, "spare sequences keeping finished requests' prefixes cached (needs -prefix-cache)")
 		outMin     = flag.Int("out-min", 16, "min generated tokens per request")
 		outMax     = flag.Int("out-max", 256, "max generated tokens per request")
 		warmup     = flag.Duration("warmup", 60*time.Second, "simulated time whose arrivals are sent but not recorded")
@@ -141,7 +161,8 @@ func main() {
 		log.Fatalf("unknown -memory %q", *memory)
 	}
 	cfg := simConfig{
-		Params: p, Policy: pol, Memory: mem, Watermark: *watermark, MaxTokensCap: *capTokens, Slots: *slots, Ctx: *ctx, BlockSize: *kvBlock, Split: *split, Verify: *verify, Rate: *rate,
+		Params: p, Policy: pol, Memory: mem, Watermark: *watermark, MaxTokensCap: *capTokens,
+		PrefixCache: *pfxCache, Holders: *holders, SharedPrefix: *shared, PrefixGroups: *groups, Slots: *slots, Ctx: *ctx, BlockSize: *kvBlock, Split: *split, Verify: *verify, Rate: *rate,
 		Requests: *requests, PromptTokens: *promptTok, OutMin: *outMin, OutMax: *outMax,
 		Warmup: *warmup, Seed: *seed,
 	}
@@ -194,7 +215,8 @@ func simulate(cfg simConfig) (simResult, error) {
 		return simResult{}, fmt.Errorf("need slots >= 1, kv-block >= 1, ctx >= kv-block")
 	}
 	scfg := sched.Config{
-		Slots: cfg.Slots, Policy: cfg.Policy, Memory: cfg.Memory, Watermark: cfg.Watermark, Verify: cfg.Verify,
+		Slots: cfg.Slots, Policy: cfg.Policy, Memory: cfg.Memory, Watermark: cfg.Watermark,
+		PrefixCache: cfg.PrefixCache, Holders: cfg.Holders, Verify: cfg.Verify,
 		BlockSize: cfg.BlockSize, Blocks: cfg.Ctx / cfg.BlockSize, SeqCap: cfg.Ctx,
 	}
 	if cfg.Split {
@@ -210,6 +232,13 @@ func simulate(cfg simConfig) (simResult, error) {
 	if cfg.PromptTokens+declared > scfg.Capacity() {
 		return simResult{}, fmt.Errorf("prompt %d + max_tokens %d exceeds KV capacity %d per request",
 			cfg.PromptTokens, declared, scfg.Capacity())
+	}
+	cfg.PrefixGroups = max(cfg.PrefixGroups, 1) // zero value: one group
+	if cfg.SharedPrefix < 0 || cfg.SharedPrefix >= cfg.PromptTokens {
+		return simResult{}, fmt.Errorf("need 0 <= shared-prefix < prompt-tokens")
+	}
+	if cfg.PrefixCache && cfg.Split {
+		return simResult{}, fmt.Errorf("-prefix-cache needs a unified cache: forking a prefix is seq_cp")
 	}
 	if cfg.OutMin < 1 || cfg.OutMin > cfg.OutMax {
 		return simResult{}, fmt.Errorf("need 1 <= out-min <= out-max, got %d..%d", cfg.OutMin, cfg.OutMax)
@@ -248,16 +277,43 @@ func simulate(cfg simConfig) (simResult, error) {
 
 	reg := metrics.NewRegistry()
 	prompt := make([]int32, cfg.PromptTokens)
+	// Token VALUES never change a price; only the prefix cache reads them.
+	// So they encode exactly two things: which prefix a request shares, and
+	// (with a cap) its drawn length, in the last token, which no request
+	// shares and the cache never hashes.
+	// The default prompt is one shared slice of zeros — fine while nothing
+	// reads values, but to a prefix cache that is every request sharing all of
+	// its prompt. With the cache on, prompts are unique beyond SharedPrefix.
+	custom := cfg.MaxTokensCap > 0 || cfg.SharedPrefix > 0 || cfg.PrefixCache
+	promptFor := func(i, length int) []int32 {
+		if !custom {
+			return prompt
+		}
+		p := make([]int32, cfg.PromptTokens)
+		g := i % cfg.PrefixGroups
+		for j := range p {
+			if j < cfg.SharedPrefix {
+				p[j] = int32(g*cfg.PromptTokens + j)
+			} else {
+				p[j] = int32(1<<20 + i*cfg.PromptTokens + j)
+			}
+		}
+		if cfg.MaxTokensCap > 0 {
+			p[len(p)-1] = int32(length)
+		}
+		return p
+	}
+	idx := 0
 	var recorded, tokens int
 	var firstRecorded, lastDone time.Time
 
 	submit := func(a arrival) error {
-		r := &sched.Request{Tokens: prompt, MaxTokens: a.maxTokens}
+		r := &sched.Request{Tokens: promptFor(idx, a.maxTokens), MaxTokens: a.maxTokens}
+		idx++
 		if cfg.MaxTokensCap > 0 {
 			// The scheduler sees only the cap; the length rides in the prompt,
 			// where eosBackend reads it. Nothing above the engine can know it —
 			// which is the whole problem worst-case reservation has.
-			r.Tokens = append([]int32{int32(a.maxTokens)}, prompt[1:]...)
 			r.MaxTokens = cfg.MaxTokensCap
 		}
 		if a.recorded {
@@ -282,6 +338,7 @@ func simulate(cfg simConfig) (simResult, error) {
 	measureFrom := start.Add(cfg.Warmup)
 	var base sched.Occupancy
 	var basePre sched.Preemption
+	var basePfx sched.Prefix
 	based := false
 
 	// 2. The event loop. Arrivals are only handed over BETWEEN ticks — exactly
@@ -291,7 +348,7 @@ func simulate(cfg simConfig) (simResult, error) {
 	for {
 		now := vclk.Now()
 		if !based && !now.Before(measureFrom) {
-			base, basePre, based = s.Occupancy(), s.Preemption(), true
+			base, basePre, basePfx, based = s.Occupancy(), s.Preemption(), s.Prefix(), true
 		}
 		for next < len(arrivals) && !arrivals[next].at.After(now) {
 			if err := submit(arrivals[next]); err != nil {
@@ -314,9 +371,12 @@ func simulate(cfg simConfig) (simResult, error) {
 
 	snap := reg.Snapshot()
 	res := simResult{
-		Policy:    cfg.Policy.String(),
-		Memory:    cfg.Memory.String(),
-		Cap:       cfg.MaxTokensCap,
+		Policy: cfg.Policy.String(),
+		Memory: cfg.Memory.String(),
+		Cap:    cfg.MaxTokensCap,
+
+		PrefixCache: cfg.PrefixCache, Holders: cfg.Holders,
+		SharedPrefix: cfg.SharedPrefix, PrefixGroups: cfg.PrefixGroups,
 		Rate:      cfg.Rate,
 		Slots:     cfg.Slots,
 		Recorded:  recorded,
@@ -347,6 +407,9 @@ func simulate(cfg simConfig) (simResult, error) {
 			res.PreemptPer1k = 1000 * float64(pre.Preempted) / float64(recorded)
 		}
 		res.RecomputePct = 100 * pre.RecomputeTime.Seconds() / occ.Seconds
+		if pfx := s.Prefix().Sub(basePfx); pfx.PromptTokens > 0 {
+			res.HitPct = 100 * float64(pfx.HitTokens) / float64(pfx.PromptTokens)
+		}
 	}
 	return res, nil
 }
@@ -375,6 +438,10 @@ func report(r simResult, wall time.Duration) {
 		fmt.Printf("preemption: %.1f per 1000 requests; recompute took %.1f%% of engine time\n",
 			r.PreemptPer1k, r.RecomputePct)
 	}
+	if r.SharedPrefix > 0 || r.PrefixCache {
+		fmt.Printf("prefix: %d shared tokens in %d group(s); cache %v, %d holders: %.1f%% of prompt tokens served from cache\n",
+			r.SharedPrefix, r.PrefixGroups, r.PrefixCache, r.Holders, r.HitPct)
+	}
 	if r.E2E.Saturated > 0 {
 		fmt.Printf("SATURATED: %d requests exceeded the 60s histogram ceiling — offered load is past capacity,\n"+
 			"the queue grows without bound, and the tail numbers above are clamped, not measured.\n", r.E2E.Saturated)
@@ -387,26 +454,28 @@ func report(r simResult, wall time.Duration) {
 const csvHeaderLine = "policy,slots,rate,recorded,throughput_tps," +
 	"ttft_p50_ms,ttft_p99_ms,qwait_p50_ms,qwait_p99_ms,prefill_p99_ms,itl_p50_ms,itl_p99_ms,e2e_p99_ms,saturated," +
 	"mean_active,kv_reserved_pct,kv_written_pct," +
-	"memory,max_tokens_cap,preempt_per_1k,recompute_pct"
+	"memory,max_tokens_cap,preempt_per_1k,recompute_pct," +
+	"prefix_cache,holders,shared_prefix,prefix_groups,hit_pct"
 
 func csvRow(r simResult) string {
 	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
-	return fmt.Sprintf("%s,%d,%.3f,%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.1f,%.1f,%s,%d,%.1f,%.1f",
+	return fmt.Sprintf("%s,%d,%.3f,%d,%.2f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.2f,%.1f,%.1f,%s,%d,%.1f,%.1f,%t,%d,%d,%d,%.1f",
 		r.Policy, r.Slots, r.Rate, r.Recorded, r.Throughput,
 		ms(r.TTFT.P50), ms(r.TTFT.P99), ms(r.QueueWait.P50), ms(r.QueueWait.P99),
 		ms(r.Prefill.P99), ms(r.ITL.P50), ms(r.ITL.P99), ms(r.E2E.P99), r.E2E.Saturated,
 		r.MeanActive, r.ReservedPct, r.WrittenPct,
-		r.Memory, r.Cap, r.PreemptPer1k, r.RecomputePct)
+		r.Memory, r.Cap, r.PreemptPer1k, r.RecomputePct,
+		r.PrefixCache, r.Holders, r.SharedPrefix, r.PrefixGroups, r.HitPct)
 }
 
 // eosBackend is the simulator's stand-in for a model that stops on its own.
 // It ends each request at the length the workload drew for it — carried in
-// the first prompt token — by marking that token Finished, exactly as the
+// the last prompt token — by marking that token Finished, exactly as the
 // real engine reports EOS. Only the sim knows the lengths; the scheduler sees
 // a cap and an EOS, as it would in production.
 type eosBackend struct {
 	engine.Backend
-	prompt    int                  // prompt length: what a recompute's prefill holds beyond is output
+	prompt    int                  // prompt length: the marker sits at position prompt-1
 	want, got map[engine.SeqID]int // drawn length, tokens produced, per sequence
 }
 
@@ -414,8 +483,10 @@ func (b *eosBackend) Prefill(seq engine.SeqID, tokens []int32, startPos int32) e
 	if err := b.Backend.Prefill(seq, tokens, startPos); err != nil {
 		return err
 	}
-	b.want[seq] = int(tokens[0])
-	b.got[seq] = len(tokens) - b.prompt // a recompute carries the output so far
+	// A prefix hit prefills from startPos, so the marker's index shifts with
+	// it; it is always present, because the last prompt token is never cached.
+	b.want[seq] = int(tokens[b.prompt-1-int(startPos)])
+	b.got[seq] = int(startPos) + len(tokens) - b.prompt // a recompute carries the output so far
 	return nil
 }
 

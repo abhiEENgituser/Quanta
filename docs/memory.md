@@ -186,6 +186,54 @@ less. That cost structure is why the
 alternative, swapping KV out instead of recomputing it, is worth measuring
 (step 8).
 
+## Prefix cache (step 6)
+
+Requests that start with the same tokens (a system prompt, say) have identical
+KV for that prefix. With `PrefixCache` on:
+
+- **Hashing.** Each full 16-token block of a prompt is hashed together with
+  everything before it. A match is confirmed against the stored tokens, so a
+  hash collision can only shorten a match.
+- **A hit** forks the matched blocks (`seq_cp`, no compute; exact, unlike
+  recompute) and prefills only the rest. The last prompt token is never
+  cached: the engine needs it prefilled to produce the first output.
+- **Shared blocks** are reference-counted and counted once in memory. Only
+  full blocks are shared, so nobody ever appends to a shared block.
+- **Holders** are spare sequence ids that keep a prefix alive after its last
+  request finishes. A request that missed keeps its whole prompt. The first
+  hit trims the holder to what was actually shared. When memory is short,
+  holders are evicted first, least recently used, before anyone waits or is
+  preempted.
+
+Simulated, 8 sequences in a 2048-token pool, 128-token prompts, reserve
+memory. Capacity is throughput at 0.6 req/s; latency is at 0.25 req/s.
+
+| shared prefix | cache | holders | capacity tok/s | TTFT p50 | TTFT p99 | ITL p99 | prompt tokens from cache |
+|---|---|---|---|---|---|---|---|
+| any | off | – | 43.4 | 1185 ms | 24.0 s | 1195 ms | 0 |
+| 64 | on | 0 | 54.2 | 679 ms | 4.8 s | 609 ms | 37.7% |
+| 64 | on | 2 | 54.2 | 603 ms | 4.8 s | 592 ms | 50.0% |
+| 96 | on | 0 | 63.4 | 399 ms | 1.4 s | 349 ms | 54.7% |
+| 96 | on | 2 | 63.4 | 346 ms | 0.85 s | 341 ms | 75.0% |
+
+- **This is the first Phase 4 change that raises throughput.** Prefill is the
+  bottleneck, and the cache removes prefill: +46% capacity at a 96-token
+  prefix. TTFT p99 drops 28×, and ITL p99 drops too, because each admission
+  stalls the batch for a shorter prefill.
+- **Holders matter below capacity, not at it.** At 0.25 req/s the engine
+  often empties, and without a holder the prefix dies with its last request.
+  At overload someone is always running with it.
+- **Limits:**
+  - only prompts are cached, not generated tokens;
+  - a hit is priced by the continuation prefill model, which step 4 found
+    underprices long starts (recalibrated in 6c);
+  - **none of this has run on the real engine yet.** The check is written
+    (`make bench-prefix`: cache off vs on, `-verify` on, beside the
+    simulator; plus `TestPrefixHitTextMatchesUncached` in the shim suite).
+    Both run later, on a quiet machine, together with the quiet rerun of
+    `make bench-preempt`. Until then the table above is the cost model's
+    prediction, not a measurement.
+
 ## Where these claims end
 
 - **The EOS model is the simulator's.** The real engine runs with EOS ignored

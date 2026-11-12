@@ -30,6 +30,7 @@ type SchedStats struct {
 	KV         kv.Stats         `json:"kv"`
 	Occupancy  sched.Occupancy  `json:"occupancy"`  // integrated to the last tick
 	Preemption sched.Preemption `json:"preemption"` // durations in nanoseconds
+	Prefix     sched.Prefix     `json:"prefix"`
 }
 
 // Stats returns the snapshot taken after the most recent tick.
@@ -38,7 +39,7 @@ func (d *Driver) Stats() SchedStats { return *d.stats.Load() }
 func (d *Driver) publish() {
 	d.stats.Store(&SchedStats{
 		Active: d.s.ActiveCount(), Queued: d.s.QueueDepth(), KV: d.s.KVStats(),
-		Occupancy: d.s.Occupancy(), Preemption: d.s.Preemption(),
+		Occupancy: d.s.Occupancy(), Preemption: d.s.Preemption(), Prefix: d.s.Prefix(),
 	})
 }
 

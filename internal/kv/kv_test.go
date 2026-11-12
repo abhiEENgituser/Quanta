@@ -388,3 +388,22 @@ func TestRandomSharingKeepsInvariants(t *testing.T) {
 		t.Fatalf("after releasing everything: %d of %d free; %d shares exercised", m.Free(), blocks, shares)
 	}
 }
+
+func TestTruncateFreesOnlyWhatNobodyElseHolds(t *testing.T) {
+	m := newManager(t, 4, 8)
+	_ = m.Reserve(0, 12) // 3 blocks
+	_ = m.Share(1, 0, 3)
+	_ = m.Reserve(2, 12)
+	if _, err := m.Truncate(0, 6); err == nil {
+		t.Fatal("truncating into the middle of a block must fail")
+	}
+	if n, err := m.Truncate(0, 4); err != nil || n != 0 {
+		t.Fatalf("truncate shared tail: freed %d, %v — want 0, seq 1 still holds it", n, err)
+	}
+	if n, _ := m.Truncate(2, 4); n != 2 || m.Tokens(2) != 4 {
+		t.Fatalf("truncate own tail: freed %d, %d tokens left — want 2, 4", n, m.Tokens(2))
+	}
+	if err := m.Check(); err != nil {
+		t.Fatal(err)
+	}
+}

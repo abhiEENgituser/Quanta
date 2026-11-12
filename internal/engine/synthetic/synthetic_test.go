@@ -254,3 +254,44 @@ func TestUnifiedPricesTheWholePool(t *testing.T) {
 	_ = be.Prefill(3, []int32{7}, 0)
 	cost("step B=3, extrapolated", step(1, 2, 3), 30_000+46+768)
 }
+
+// A forked prefix is one set of cells, however many sequences share it — in
+// n_kv, which prices every op, and after its first owner is gone.
+func TestForkedPrefixIsCountedOnce(t *testing.T) {
+	p := testParams()
+	p.Unified = &costmodel.Unified{
+		Step:     costmodel.Linear{Terms: costmodel.StepTerms(2), InterceptUS: 20_000, CoefUS: []float64{5_000, 2, 1}},
+		Prefill:  costmodel.Linear{Terms: costmodel.PrefillTerms, InterceptUS: 10_000, CoefUS: []float64{8_000, 1, 0.25}},
+		BatchMax: 2,
+	}
+	v := clock.NewVirtual(time.Unix(0, 0))
+	be, err := NewUnified(v, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = be.Prefill(0, make([]int32, 300), 0)
+	if err := be.Fork(0, 1, 256); err != nil {
+		t.Fatal(err)
+	}
+	if got := be.Cells(); got != 300 {
+		t.Fatalf("after fork: %d cells, want 300 — the 256 shared are seq 0's", got)
+	}
+	// 10 tokens at 256: attended 10·256 + 55 = 2615; 310 cells -> n_kv 512.
+	// Counting the prefix twice would make it 566 cells, n_kv 768.
+	before := v.Now()
+	if err := be.Prefill(1, make([]int32, 10), 256); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := v.Now().Sub(before), time.Duration(10_000+80_000+2_615+1_280)*time.Microsecond; got != want {
+		t.Fatalf("continuation after fork cost %v, want exactly %v", got, want)
+	}
+	// The shared cells outlive their first owner; a suffix evict trims them.
+	_, _ = be.Evict(0, 0, -1)
+	if got := be.Cells(); got != 266 {
+		t.Fatalf("after evicting seq 0: %d cells, want 266 (256 shared + 10 own)", got)
+	}
+	_, _ = be.Evict(1, 100, -1)
+	if got := be.Cells(); got != 100 {
+		t.Fatalf("after trimming seq 1 to 100: %d cells, want 100", got)
+	}
+}

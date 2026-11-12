@@ -232,3 +232,46 @@ func TestWatermarkCutsRecomputeThrash(t *testing.T) {
 	t.Logf("reserve %.1f tok/s | on-demand: w0 %.1f tok/s, %.0f/1k, recompute %.1f%% | w16 %.1f tok/s, %.0f/1k, recompute %.1f%%",
 		res.Throughput, bare.Throughput, bare.PreemptPer1k, bare.RecomputePct, wm.Throughput, wm.PreemptPer1k, wm.RecomputePct)
 }
+
+// A shared prefix changes nothing until the cache is on: token values never
+// enter a price, so the run is identical to one with no prefix at all.
+func TestSharedPrefixAloneChangesNothing(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Split, cfg.Slots, cfg.Requests = false, 8, 400
+	plain, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SharedPrefix = 96
+	prefixed, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixed.SharedPrefix = 0
+	if !reflect.DeepEqual(plain, prefixed) {
+		t.Fatalf("a shared prefix without the cache changed the run:\n%+v\n%+v", plain, prefixed)
+	}
+}
+
+// The step 6 claim. This workload is prefill-bound, so serving 96 of every
+// 128 prompt tokens from cache raises capacity, and holders — keeping the
+// prefix through idle gaps — lift the hit rate to what the prefix allows.
+func TestPrefixCacheRaisesCapacity(t *testing.T) {
+	cfg := baseConfig(t)
+	cfg.Split, cfg.Slots, cfg.Rate, cfg.Requests, cfg.SharedPrefix = false, 8, 0.6, 600, 96
+	off, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.PrefixCache, cfg.Holders = true, 2
+	on, err := simulate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if on.Throughput < 1.3*off.Throughput || on.HitPct < 74 {
+		t.Errorf("capacity %.1f -> %.1f tok/s, hit %.1f%% — want +30%% and ~75%% (96 of 128) served from cache",
+			off.Throughput, on.Throughput, on.HitPct)
+	}
+	t.Logf("capacity: %.1f tok/s without the cache, %.1f with it (%.1f%% of prompt tokens from cache)",
+		off.Throughput, on.Throughput, on.HitPct)
+}
