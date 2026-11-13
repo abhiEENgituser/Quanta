@@ -234,6 +234,77 @@ memory. Capacity is throughput at 0.6 req/s; latency is at 0.25 req/s.
     `make bench-preempt`. Until then the table above is the cost model's
     prediction, not a measurement.
 
+## Throughput and tail against KV capacity (step 7a)
+
+Run `./bench/configs/kv_sweep.sh && python3 bench/plot/plot_kv.py`
+writes `bench/results/sim/kv_sweep.{csv,png}` in seconds, deterministically
+(a rerun is byte-identical). Five pool sizes, 3 seeds each, 1000 requests,
+four ways to spend the same pool on the same workload:
+
+- **split**: fixed slots of pool/384 tokens each, at most 4 (a request needs up to
+  128 + 256 tokens; a 1024 pool seats 2, not 4);
+- **reserve** and **on-demand** (watermark = a quarter of the pool): unified pool;
+- **on-demand + prefix cache** (2 holders): the same, on prompts that share a
+  96-token system prompt. A shared prefix alone changes no price, so the other
+  three see the same requests.
+
+Capacity is throughput at 0.60 req/s (past every configuration's limit); the
+tail is TTFT p99 at 0.25 req/s. Medians of 3 seeds, tok/s:
+
+| pool | split | reserve | on-demand | on-demand + prefix cache |
+|---|---|---|---|---|
+| 512 | 29.0 | 31.1 | 33.1 | 42.7 |
+| 768 | 37.2 | 39.9 | 36.3 | 49.9 |
+| 1024 | 37.2 | 38.4 | 39.5 | 54.9 |
+| 1536 | 43.3 | 42.8 | 42.1 | 62.0 |
+| 2048 | 43.3 | 43.2 | 43.0 | 63.0 |
+
+TTFT p99 at 0.25 req/s, seconds ("sat" = seeds of 3 that hit the 60 s
+histogram ceiling, so the value is clamped, not measured):
+
+| pool | split | reserve | on-demand | on-demand + prefix cache |
+|---|---|---|---|---|
+| 512 | 60 (sat 3) | 60 (sat 3) | 60 (sat 3) | 31.6 |
+| 768 | 46 (sat 2) | 35.6 | 49 (sat 3) | 11.7 |
+| 1024 | 46 (sat 2) | 39 (sat 2) | 33.2 | 5.7 |
+| 1536 | 24.8 | 24.7 | 27 (sat 2) | 0.9 |
+| 2048 | 24.8 | 24.0 | 23.1 (sat 1) | 0.8 |
+
+What it says:
+
+- **On this workload, memory policy alone moves throughput only a little.**
+  Split, reserve and on-demand sit within about 15% of each other at the
+  smallest pool, within 10% from 768 up, and tie at 1536–2048. Seeds spread
+  by about 1 tok/s, so gaps of 2–4 tok/s are real in the simulator, but
+  small next to the cache's. The workload is prefill-bound: giving requests more or less KV
+  changes how many are in flight (a pool of 2048 holds 6.3 reserved vs 4.0
+  split), not how fast the engine prefills.
+- **The prefix cache is the only line that separates:** +46% capacity over
+  reserve at 2048 and +29% over on-demand even at 512, because it removes
+  prefill work. Its tail is lower
+  by 1–2 orders of magnitude from 1024 up.
+- **Tight pools hurt on-demand:** at 768 it is 9% below reserve (36.3 vs
+  39.9) and preempts 146 times per 1000 requests. The price shows in panel (c);
+  prefix-cache runs preempt more at small pools (probably because more
+  requests fit, which was not tested) and fall to ~0 at 2048.
+- **Small pools saturate everyone at 0.25 req/s.** At 512 every non-cache
+  configuration hits the 60 s ceiling: that load is past what a 512-token
+  pool can serve.
+- **Split plateaus at 1536** because it is capped at 4 slots (its batch curve
+  was calibrated to 6, and the workload seats 4 at 1536).
+
+Caveats specific to this sweep:
+
+- **Exact output lengths only.** Real clients send a cap, and reserve is much
+  worse under a cap (see "What the simulator says"): this sweep deliberately
+  keeps Phase 3's workload.
+- **The split and unified prices come from calibrations taken on different
+  days.** The few-percent gaps between split, reserve and on-demand are
+  inside that drift. Step 7b recalibrates all three in one session and reruns
+  this sweep; until then read those three lines as tied.
+- **The prefix-cache line is a prediction**, not a measurement, until the
+  real-engine run (`make bench-prefix`).
+
 ## Where these claims end
 
 - **The EOS model is the simulator's.** The real engine runs with EOS ignored
