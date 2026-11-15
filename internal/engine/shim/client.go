@@ -272,3 +272,45 @@ func (c *Client) Info() (Info, error) {
 	}{"info"}, &resp)
 	return resp, err
 }
+
+// Swapped is a sequence's KV parked in the shim's memory: not on the wire, only
+// a handle. Not part of engine.Backend — no scheduler uses swap yet; it exists
+// to measure swap against recompute (cmd/quanta-swapbench).
+type Swapped struct {
+	Handle int64 `json:"handle"`
+	Bytes  int   `json:"bytes"`  // size of the saved KV
+	Tokens int32 `json:"tokens"` // positions it covers
+	Micros int64 `json:"us"`     // the shim's own time for the op, socket excluded
+}
+
+// SwapOut copies seq's KV into shim memory and frees its cells. The sequence
+// id is empty afterwards and may be reused for anything.
+func (c *Client) SwapOut(seq engine.SeqID) (Swapped, error) {
+	var resp Swapped
+	err := c.call("swap_out", struct {
+		Op  string `json:"op"`
+		Seq int32  `json:"seq"`
+	}{"swap_out", int32(seq)}, &resp)
+	return resp, err
+}
+
+// SwapIn restores a swapped-out sequence into an empty seq id, consuming the
+// handle. Fails with the handle intact when the pool has no room, so it can be
+// retried after memory is freed. The next Step emits the token that was due.
+func (c *Client) SwapIn(seq engine.SeqID, handle int64) (Swapped, error) {
+	var resp Swapped
+	err := c.call("swap_in", struct {
+		Op     string `json:"op"`
+		Seq    int32  `json:"seq"`
+		Handle int64  `json:"handle"`
+	}{"swap_in", int32(seq), handle}, &resp)
+	return resp, err
+}
+
+// SwapDrop forgets a swapped-out sequence and frees its buffer.
+func (c *Client) SwapDrop(handle int64) error {
+	return c.call("swap_drop", struct {
+		Op     string `json:"op"`
+		Handle int64  `json:"handle"`
+	}{"swap_drop", handle}, nil)
+}

@@ -1,0 +1,13 @@
+shim: unified=true n_ctx=2048  reps=15 (+2 warmup)
+
+tokens | recompute (prefill)        | swap (out + in)            | inside the shim    |   KV size |  speedup
+    16 |    134.7 ms [ 122.5– 232.5] |     0.31 ms [  0.24–  0.37] | out  0.06 in  0.10 ms |   0.20 MB |     433×
+    64 |    469.6 ms [ 459.4– 481.0] |     0.49 ms [  0.44–  0.53] | out  0.14 in  0.16 ms |   0.79 MB |     949×
+   128 |    930.2 ms [ 919.0–1023.3] |     0.71 ms [  0.68–  0.76] | out  0.26 in  0.24 ms |   1.57 MB |    1315×
+   256 |   1859.9 ms [1857.8–1867.3] |     1.11 ms [  1.07–  1.22] | out  0.49 in  0.39 ms |   3.15 MB |    1682×
+   384 |   2825.5 ms [2814.5–2844.1] |     1.61 ms [  1.56–  1.66] | out  0.77 in  0.62 ms |   4.72 MB |    1753×
+
+KV size: 12302 bytes per token (12.3 KB).
+Swap beats recompute when prefill runs below  bandwidth / (2 x KV bytes per token).
+  over a 12 GB/s link (ASSUMED, not measured): break-even 487743 tokens/s of prefill
+  this CPU's prefill: ~136 tokens/s  ->  swap wins by a factor of ~3589

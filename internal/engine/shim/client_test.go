@@ -430,6 +430,98 @@ func TestPrefixHitTextMatchesUncached(t *testing.T) {
 	t.Logf("%d of %d prompt tokens from cache: all %d tokens identical to the uncached run", n, len(toks), total)
 }
 
+// TestSwapIsExact is swap, on the real model, where recompute was not: generate
+// k tokens, swap the sequence out (cells freed, KV parked in the shim), swap it
+// back — into a DIFFERENT seq id, to prove the saved bytes carry everything —
+// and generate the rest. The restored bytes are the bytes, so the text must
+// match the uninterrupted run exactly at every k; recompute's flip at k=8 and
+// k=16 (TestRecomputeIsSameModelNotSameBits) must not appear here.
+func TestSwapIsExact(t *testing.T) {
+	c := dialOrSkip(t)
+	const total = 20
+
+	toks, err := c.Tokenize("The capital of France is", true)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	gen := func(k int) []int32 {
+		reset(t, c, 0)
+		reset(t, c, 1)
+		if err := c.Prefill(0, toks, 0); err != nil {
+			t.Fatalf("prefill: %v", err)
+		}
+		seq := engine.SeqID(0)
+		var ids []int32
+		for i := 0; i < total; i++ {
+			if k > 0 && i == k {
+				sw, err := c.SwapOut(seq)
+				if err != nil {
+					var opErr *OpError
+					if errors.As(err, &opErr) && strings.Contains(opErr.Msg, "unknown op") {
+						t.Skipf("shim predates swap: rebuild it (%v)", err)
+					}
+					t.Fatalf("k=%d: swap_out: %v", k, err)
+				}
+				if want := int32(len(toks) + k); sw.Tokens != want || sw.Bytes == 0 {
+					t.Fatalf("k=%d: swapped %d tokens / %d bytes, want %d tokens", k, sw.Tokens, sw.Bytes, want)
+				}
+				if min, max, _ := c.PosRange(seq); min != -1 || max != -1 {
+					t.Fatalf("k=%d: after swap_out pos_range = [%d,%d], want empty", k, min, max)
+				}
+				seq = 1 // come back under another id
+				if _, err := c.SwapIn(seq, sw.Handle); err != nil {
+					t.Fatalf("k=%d: swap_in: %v", k, err)
+				}
+				if min, max, _ := c.PosRange(seq); min != 0 || max != sw.Tokens-1 {
+					t.Fatalf("k=%d: after swap_in pos_range = [%d,%d], want [0,%d]", k, min, max, sw.Tokens-1)
+				}
+				if _, err := c.SwapIn(seq, sw.Handle); err == nil {
+					t.Fatalf("k=%d: a handle must be consumed by swap_in", k)
+				}
+			}
+			res, err := c.Step([]engine.SeqID{seq})
+			if err != nil {
+				t.Fatalf("k=%d: step %d: %v", k, i, err)
+			}
+			ids = append(ids, res.Tokens[0].ID)
+		}
+		return ids
+	}
+
+	ref := gen(0)
+	for _, k := range []int{1, 2, 4, 8, 12, 16} {
+		if got := gen(k); fmt.Sprint(got) != fmt.Sprint(ref) {
+			t.Errorf("k=%d: swapped run diverged from the uninterrupted one:\n got: %v\nwant: %v", k, got, ref)
+		}
+	}
+	reset(t, c, 0)
+	reset(t, c, 1)
+}
+
+// A dropped handle is gone; dropping twice reports nothing to drop but is not an error.
+func TestSwapDropForgets(t *testing.T) {
+	c := dialOrSkip(t)
+	reset(t, c, 0)
+	toks, _ := c.Tokenize("The capital of France is", true)
+	if err := c.Prefill(0, toks, 0); err != nil {
+		t.Fatalf("prefill: %v", err)
+	}
+	sw, err := c.SwapOut(0)
+	if err != nil {
+		var opErr *OpError
+		if errors.As(err, &opErr) && strings.Contains(opErr.Msg, "unknown op") {
+			t.Skipf("shim predates swap: rebuild it (%v)", err)
+		}
+		t.Fatalf("swap_out: %v", err)
+	}
+	if err := c.SwapDrop(sw.Handle); err != nil {
+		t.Fatalf("swap_drop: %v", err)
+	}
+	if _, err := c.SwapIn(0, sw.Handle); err == nil {
+		t.Fatal("swap_in of a dropped handle must fail")
+	}
+}
+
 // TestFullCacheIsRecoverable: running out of KV cells must be decode_rc 1
 // with NOTHING changed — neither llama.cpp's cache nor the shim's own state —
 // so the scheduler can free memory and retry. Needs a tiny unified shim:

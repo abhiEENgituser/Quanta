@@ -111,9 +111,12 @@ would notice. vLLM's recompute has the same property; closing it takes
 batch-invariant kernels, at a speed cost.
 
 Fork is exact by contrast: `seq_cp` copies the cells, and
-`TestForkSharesPrefix` matches the golden text exactly. Swapping KV out to
-host memory and back would be exact for the same reason. That gives step 8's
-swap-vs-recompute comparison a correctness side as well as a cost side.
+`TestForkSharesPrefix` matches the golden text exactly. So is swapping KV out
+and back in: `TestSwapIsExact` swaps at k = 1, 2, 4, 8, 12 and 16 (back into a
+*different* sequence id) and all 20 tokens match the uninterrupted run every
+time, including k = 8 and 16 where recompute flipped. That gives the
+swap-vs-recompute comparison (`docs/phase4.md`) a correctness side as well as a cost
+side.
 
 ## The watermark
 
@@ -248,6 +251,11 @@ each beside the simulator on the same workload.
 | on | real | 27.0 | 117 ms | 220 ms | 93 ms | 90.5% |
 | on | sim | 27.0 | 147 ms | 256 ms | 77 ms | 90.5% |
 
+- **The text is unchanged by a hit.** `TestPrefixHitTextMatchesUncached`
+  (96 of the 105 prompt tokens forked, the last 9 prefilled): all 20 generated
+  tokens are identical to the uncached run. A hit is exact because the fork
+  copies cells and the suffix prefill sees the same K/V; the recompute flip
+  does not appear.
 - **Correct, and used:** 99 of 100 lookups hit (the first has nothing to hit),
   9504 of 10500 prompt tokens came from cache, zero bookkeeping drift with
   forks and holders checked against llama.cpp every tick, every request

@@ -202,6 +202,41 @@ empty). Go keeps its own accounting; this is how that accounting is checked agai
   its last token.
 - `seq_cp` returns `void` (Constraint 2), so verify with `pos_range(dst)`.
 
+### `swap_out`, `swap_in`, `swap_drop` (Phase 4)
+
+```json
+→ {"op":"swap_out","seq":0}
+← {"ok":true,"handle":1,"bytes":4915200,"tokens":400,"us":2310}
+
+→ {"op":"swap_in","seq":3,"handle":1}
+← {"ok":true,"bytes":4915200,"tokens":400,"us":2890}
+
+→ {"op":"swap_drop","handle":1}
+← {"ok":true,"dropped":true}
+```
+
+Park a sequence's KV in the shim's own memory and bring it back, instead of discarding it and
+recomputing (the alternative `evict` + `prefill` costs a whole prefill).
+
+- **`swap_out`** serialises the sequence with `llama_state_seq_get_data`, then frees its cells
+  (`seq_rm`). The bytes **never cross the socket**: at ~12 KB per token a 400-token sequence is
+  ~5 MB, which would swamp the thing being measured. The reply is a handle. `us` is the shim's own
+  time for the op, socket excluded.
+- **`swap_in`** restores into an **empty** `seq`, which need not be the id it left from:
+  `llama_state_seq_set_data` re-places the cells wherever there is room. It also restores what
+  llama.cpp's state does not carry — the sequence's position and its already-sampled pending
+  token — so the next `step` emits the token that was due. The handle is consumed on success. On
+  failure (no room in the pool) the handle stays valid: free memory and retry.
+- **`swap_drop`** forgets a handle and frees its buffer (the request was cancelled). Unknown
+  handles are `dropped:false`, not an error.
+- **Exact, unlike recompute.** The restored bytes are the saved bytes, so generation continues
+  bit for bit (`TestSwapIsExact`). A recompute re-derives them through a different kernel and can
+  flip a near-tie (`docs/memory.md`).
+- **Sharing is not preserved.** A forked prefix swaps out as a private copy and comes back as
+  one: after `swap_in`, nothing else shares its cells.
+- **Needs the sequence's cache to start at position 0**, and a prefilled sequence (one with a
+  pending token).
+
 ### `info`
 
 ```json

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <unordered_map>
@@ -78,6 +79,14 @@ struct seq_state {
     bool        prefilled   = false; // Has this sequence ingested its prompt?
 };
 
+// A swapped-out sequence: its KV as llama.cpp serialises it, plus the state llama.cpp doesn't
+// keep for us (position, the already-sampled token waiting to be returned)
+struct swapped {
+    vector<uint8_t> kv;
+    seq_state       st;
+    llama_pos       tokens = 0; // positions the KV covers, for the caller's accounting
+};
+
 struct engine {
     llama_model*                      model  = nullptr;
     const llama_vocab*                vocab  = nullptr;
@@ -89,7 +98,13 @@ struct engine {
     bool                              ignore_eos = false; // Benchmarking: never finish, output length = max_tokens
     bool                              unified    = false; // One KV pool shared by all seqs (-U); fork needs it
     unordered_map<llama_seq_id, seq_state> seqs; // Per-stream state tracker
+    unordered_map<int64_t, swapped>        swaps; // Swapped-out sequences, by handle
+    int64_t                                next_handle = 1;
 };
+
+static int64_t micros_since(chrono::steady_clock::time_point t0) {
+    return chrono::duration_cast<chrono::microseconds>(chrono::steady_clock::now() - t0).count();
+}
 
 static json err_json(const string& msg) { return {{"ok", false}, {"error", msg}}; }
 
@@ -287,6 +302,62 @@ static json handle_fork(engine& eng, const json& req) {
     return {{"ok", true}};
 }
 
+// "swap_out": copy a sequence's KV into a shim-side buffer and free its cells. The bytes never
+// cross the socket (a few MB would swamp the timing): the caller gets a handle to swap back in
+static json handle_swap_out(engine& eng, const json& req) {
+    auto t0 = chrono::steady_clock::now();
+    llama_seq_id seq = req.value("seq", -1);
+    if (seq < 0 || seq >= eng.n_seqs) return err_json("invalid seq");
+    auto it = eng.seqs.find(seq);
+    if (it == eng.seqs.end() || !it->second.has_pending) return err_json("seq not prefilled: " + to_string(seq));
+
+    llama_memory_t mem = llama_get_memory(eng.ctx);
+    if (llama_memory_seq_pos_min(mem, seq) != 0) return err_json("swap needs the sequence's cache to start at position 0");
+
+    swapped sw;
+    sw.st     = it->second;
+    sw.tokens = llama_memory_seq_pos_max(mem, seq) + 1;
+    sw.kv.resize(llama_state_seq_get_size(eng.ctx, seq));
+    size_t n = llama_state_seq_get_data(eng.ctx, sw.kv.data(), sw.kv.size(), seq);
+    if (n != sw.kv.size()) return err_json("llama_state_seq_get_data wrote " + to_string(n) + " of " + to_string(sw.kv.size()));
+
+    llama_memory_seq_rm(mem, seq, 0, -1); // The cells are free from here on
+    eng.seqs.erase(seq);
+
+    int64_t h = eng.next_handle++;
+    json out = {{"ok", true}, {"handle", h}, {"bytes", sw.kv.size()}, {"tokens", sw.tokens}};
+    eng.swaps[h] = move(sw);
+    out["us"] = micros_since(t0);
+    return out;
+}
+
+// "swap_in": restore a swapped-out sequence into an EMPTY seq id (any id: cells are re-placed
+// wherever llama.cpp finds room). Failure keeps the handle, so it can be retried after freeing memory
+static json handle_swap_in(engine& eng, const json& req) {
+    auto t0 = chrono::steady_clock::now();
+    llama_seq_id seq = req.value("seq", -1);
+    if (seq < 0 || seq >= eng.n_seqs) return err_json("invalid seq");
+    auto it = eng.swaps.find(req.value("handle", (int64_t)-1));
+    if (it == eng.swaps.end()) return err_json("unknown swap handle");
+    llama_memory_t mem = llama_get_memory(eng.ctx);
+    if (llama_memory_seq_pos_max(mem, seq) != -1) return err_json("seq not empty (evict first)");
+
+    swapped& sw = it->second;
+    if (llama_state_seq_set_data(eng.ctx, sw.kv.data(), sw.kv.size(), seq) == 0)
+        return err_json("llama_state_seq_set_data failed (no room, or a bad buffer)");
+
+    eng.seqs[seq] = sw.st; // Position and the pending token: the next step emits what was due
+    json out = {{"ok", true}, {"bytes", sw.kv.size()}, {"tokens", sw.tokens}};
+    eng.swaps.erase(it);
+    out["us"] = micros_since(t0);
+    return out;
+}
+
+// "swap_drop": forget a swapped-out sequence (its request was cancelled) and free the buffer
+static json handle_swap_drop(engine& eng, const json& req) {
+    return {{"ok", true}, {"dropped", eng.swaps.erase(req.value("handle", (int64_t)-1)) > 0}};
+}
+
 // "info": the engine's actual shape, as llama.cpp configured it (n_ctx is padded up from -c)
 static json handle_info(engine& eng) {
     return {{"ok", true}, {"n_ctx", llama_n_ctx(eng.ctx)}, {"n_ctx_seq", llama_n_ctx_seq(eng.ctx)},
@@ -304,6 +375,9 @@ static json dispatch(engine& eng, const string& body) {
         if (op == "evict")     return handle_evict(eng, req);
         if (op == "pos_range") return handle_pos_range(eng, req);
         if (op == "fork")      return handle_fork(eng, req);
+        if (op == "swap_out")  return handle_swap_out(eng, req);
+        if (op == "swap_in")   return handle_swap_in(eng, req);
+        if (op == "swap_drop") return handle_swap_drop(eng, req);
         if (op == "info")      return handle_info(eng);
         if (op == "echo")     { req["ok"] = true; return req; }
         return err_json("unknown op: " + op);

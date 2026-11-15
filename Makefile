@@ -1,4 +1,4 @@
-.PHONY: build test shim clean lint-clock bench-single calibrate validate sim-sweep bench-policies bench-preempt bench-prefix
+.PHONY: build test shim clean lint-clock bench-single calibrate validate sim-sweep bench-policies bench-preempt bench-prefix bench-swap
 
 # Real-engine spot check of the sim sweep: static vs continuous at 3 rates on
 # the real shim, then quanta-sim on the SAME workload (shared generator) for
@@ -22,6 +22,13 @@ bench-preempt:
 bench-prefix:
 	systemd-inhibit --what=sleep:idle --why="quanta prefix bench" \
 	  ./bench/configs/bench_prefix.sh
+
+# Swap vs recompute on the real engine: prefill of n tokens against swap_out +
+# swap_in of the same sequence, medians over repeats. A few minutes; quiet
+# machine for the timings.
+bench-swap:
+	systemd-inhibit --what=sleep:idle --why="quanta swap bench" \
+	  ./bench/configs/bench_swap.sh
 
 # Static vs continuous across arrival rates, in the simulator. No inhibit, no
 # pinning: virtual time can't be corrupted by a suspend or a busy core, and
