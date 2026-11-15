@@ -1,3 +1,3 @@
-policy,slots,rate,recorded,throughput_tps,ttft_p50_ms,ttft_p99_ms,qwait_p50_ms,qwait_p99_ms,prefill_p99_ms,itl_p50_ms,itl_p99_ms,e2e_p99_ms,saturated,mean_active,kv_reserved_pct,kv_written_pct,memory,max_tokens_cap,preempt_per_1k,recompute_pct
-continuous,8,0.200,94,26.81,940.0,15622.1,26.0,14753.8,1809.4,54.7,78.0,30457.9,0,1.60,42.4,26.2,reserve,0,0.0,0.0
-continuous,8,0.200,100,26.71,938.5,15622.1,24.3,14753.8,1809.4,54.6,78.0,30457.9,0,1.59,41.7,25.6,reserve,0,0.0,0.0
+policy,slots,rate,recorded,throughput_tps,ttft_p50_ms,ttft_p99_ms,qwait_p50_ms,qwait_p99_ms,prefill_p99_ms,itl_p50_ms,itl_p99_ms,e2e_p99_ms,saturated,mean_active,kv_reserved_pct,kv_written_pct,memory,max_tokens_cap,preempt_per_1k,recompute_pct,prefix_cache,holders,shared_prefix,prefix_groups,hit_pct
+continuous,8,0.200,94,26.86,921.1,13729.8,23.7,12861.4,1753.1,52.1,74.9,27574.3,0,1.55,40.9,25.1,reserve,0,0.0,0.0,false,0,0,1,0.0
+continuous,8,0.200,100,26.76,914.4,13729.8,21.9,12861.4,1753.1,52.0,74.9,27574.3,0,1.53,40.2,24.6,reserve,0,0.0,0.0,false,0,0,1,0.0

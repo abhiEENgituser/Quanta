@@ -1,24 +1,24 @@
 {
   "prefill": {
-    "intercept_us": 3483.1442786068656,
-    "slope_us_per_token": 8242.73525230988,
-    "r2": 0.9999514921563476,
+    "intercept_us": -8761.487562189111,
+    "slope_us_per_token": 7504.507862473348,
+    "r2": 0.9999131323277355,
     "n_points": 6,
-    "max_abs_residual_us": 16109.200426439173
+    "max_abs_residual_us": 15269.361762615546
   },
   "step": {
-    "intercept_us": 24919.917467094143,
-    "slope_us_per_token": 4.678071681864986,
-    "r2": 0.4469773687650873,
+    "intercept_us": 22184.864994929172,
+    "slope_us_per_token": 6.914972644720412,
+    "r2": 0.7864666564967412,
     "n_points": 136,
-    "max_abs_residual_us": 3828.062310768044
+    "max_abs_residual_us": 2957.0923909963167
   },
   "step_batch": {
-    "intercept_us": 14653.666666666664,
-    "slope_us_per_token": 10882.857142857143,
-    "r2": 0.9610301483431936,
+    "intercept_us": 13324.133333333339,
+    "slope_us_per_token": 11061.057142857142,
+    "r2": 0.9614313193904742,
     "n_points": 6,
-    "max_abs_residual_us": 5168.761904761908
+    "max_abs_residual_us": 5489.695238095235
   },
   "batch_ref_ctx": 128,
   "unified": {
@@ -34,21 +34,21 @@
         "attended",
         "B*n_kv"
       ],
-      "intercept_us": 25479.142844433587,
+      "intercept_us": 23728.433638605446,
       "coef_us": [
-        6656.044150376199,
-        27109.607726588118,
-        28153.531688141175,
-        47766.569577522496,
-        50795.393759008395,
-        73675.55300441461,
-        71944.71952387856,
-        2.8101274119874224,
-        0.4701266011985497
+        6870.294292744092,
+        25522.78630790489,
+        26909.011699894425,
+        45335.47858671505,
+        47419.72102247581,
+        66957.12968589076,
+        68443.8023036432,
+        5.268200020511921,
+        0.30521546312933134
       ],
-      "r2": 0.9731010645137507,
+      "r2": 0.9993428654197907,
       "n_points": 94,
-      "max_abs_residual_us": 27556.891948470977
+      "max_abs_residual_us": 3781.7662659508132
     },
     "prefill": {
       "terms": [
@@ -56,27 +56,27 @@
         "attended",
         "n*n_kv"
       ],
-      "intercept_us": 52521.99289044563,
+      "intercept_us": 42106.3169269737,
       "coef_us": [
-        6917.060201994228,
-        1.2211670751092636,
-        0.9970022379465581
+        7414.865938046387,
+        1.43807994087021,
+        0.1329975338224497
       ],
-      "r2": 0.9938247585195183,
+      "r2": 0.9991840304481749,
       "n_points": 28,
-      "max_abs_residual_us": 172110.74424787913
+      "max_abs_residual_us": 50862.691275742225
     },
     "batch_max": 8,
     "pool_cells": 2048,
-    "mhz_mean": 2187.7865314385735,
-    "mhz_min": 1449.92725
+    "mhz_mean": 1730.8338984186541,
+    "mhz_min": 1449.90925
   },
   "meta": {
-    "fitted_at": "2026-09-01T13:14:28+05:30",
+    "fitted_at": "2026-11-13T17:22:24+05:30",
     "source": "quanta-calibrate v2: lengths=16,32,64,128,256,512, steps=24, sweeps=3, thermal-warmup=1m0s, shuffled order, per-x medians",
     "engine_args": "-t 3, engine cores 0-2, calibrator core 3, governor performance",
-    "mhz_mean": 2153.119583333334,
-    "mhz_min": 1449.802875,
-    "notes": " | batch sweep: B=1..6 at ctx=128, 3 sweeps, 2026-09-01T13:16:45+05:30 | unified: B=1..8, step fills=[0 448 896 1344], ramp 32+48, prefill n=[16 64 128 256] fills=[0 512 1024 1536], 3 sweeps, 2026-10-24T13:27:14+05:30 | unified: B=1..8, filler grid fills=[0 448 896 1344] ramp 32+48, context grid B=[2 4 6] ctx=[128 256], prefill n=[16 64 128 256] fills=[0 512 1024 1536], 3 sweeps, 2026-10-24T14:36:05+05:30 | unified WARNING: MHz declined during recording (2425 -\u003e 1951) — thermal not settled"
+    "mhz_mean": 1971.5843560606052,
+    "mhz_min": 1499.9938750000001,
+    "notes": "WARNING: MHz declined during recording (2106 -\u003e 1839) — thermal not settled | batch sweep: B=1..6 at ctx=128, 3 sweeps, 2026-11-13T17:24:39+05:30 | unified: B=1..8, filler grid fills=[0 448 896 1344] ramp 32+48, context grid B=[2 4 6] ctx=[128 256], prefill n=[16 64 128 256] fills=[0 512 1024 1536], 3 sweeps, 2026-11-13T17:37:52+05:30"
   }
 }

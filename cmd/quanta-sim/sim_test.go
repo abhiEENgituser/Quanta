@@ -86,6 +86,12 @@ func TestLowLoadIsJustTheCostModel(t *testing.T) {
 // prefill stall every admission injects into the running batch.
 func TestContinuousTradesITLForTTFT(t *testing.T) {
 	cfg := baseConfig(t)
+	// Past the knee, not on it. The ITL p99 cliff is where prefill stalls cross
+	// 1% of gaps: a threshold, so a recalibration that moves clocks a few
+	// percent moves it (just under 0.20 req/s on one fit, just over on the
+	// next), and a test AT the knee passes or fails on that alone. 0.22 holds
+	// on both fits and stays below static's saturation.
+	cfg.Rate = 0.22
 	cfg.Policy = sched.Static
 	st, err := simulate(cfg)
 	if err != nil {

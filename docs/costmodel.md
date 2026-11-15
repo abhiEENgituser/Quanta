@@ -266,6 +266,46 @@ calibrations; unless both were fitted in the same session, the comparison
 carries the drift between them (B=1 at ctx 64 is the same computation in both
 modes, yet the two models differed by 7% across two sessions).
 
+### Refit, 2026-11-13: one session for all three phases
+
+Step 7 recalibrated split lines, the batch curve, and the unified model in a
+single session (`make calibrate`, then `make validate` and the real benches in
+the same sitting), so split and unified prices no longer carry day-to-day
+drift between them.
+
+```
+step base[B] (ms):  1: 23.7   2: 30.6   3: 49.3   4: 50.6   5: 69.1   6: 71.1   7: 90.7   8: 92.2
+step:     +5.27 us per attended cell, +0.31 us per B·n_kv           R² = 0.999
+prefill:  42.1 ms + 7.41 ms·n + 1.44 us·attended + 0.13 us·n·n_kv    R² = 0.999
+```
+
+- **Better fit than the first one** (R² 0.973 → 0.999 for steps, 0.994 →
+  0.999 for prefill), on a settled machine. The first fit's known prefill
+  problems (drift in single-sample buckets) are not visible in the new R²;
+  the churn validation below is the check that counts.
+- **The staircase held a fourth time:** B=3 ≈ B=4, 5 ≈ 6, 7 ≈ 8.
+- **One coefficient moved a lot and I do not know why:** a sequence's own
+  context cost 5.27 µs per cell, against 2.81 before; the mask scan fell from
+  0.47 to 0.31 µs. The bases moved the other way (B=1: 25.5 → 23.7 ms). The
+  two fits attribute time differently between "base", "own context" and
+  "pool scan", and at the contexts this project runs (~200–400 tokens per
+  sequence) the totals agree within a few percent, but at long contexts the
+  doubled own-context term would matter. The sampler's mean clock (1731 vs
+  2188 MHz) averages every logical CPU including idle ones, so it does not
+  explain this either. Treat the new split between terms as unexplained until
+  a calibration at longer contexts separates them.
+- **Churn validation PASSED** on the new fit (8 slots, 4 min): net of control,
+  prefill −3.8% and steps −4.9% (before: +1.9%, −4.2%). The controls before
+  and after churn read −0.5% / −4.4% for prefill and +0.0% / −0.5% for steps.
+- **Consequences for earlier results:** capacities in the simulator rose 3–6%
+  and tails shrank ~10%, with no change in any conclusion. The Phase 3 sweep
+  (`sweep.csv`) was regenerated from the new fit: the continuous-batching ITL
+  cliff still sits at 0.20 req/s, and static's TTFT p99 reaches the 60 s
+  ceiling at 0.30 req/s instead of 0.28. One test that sat exactly on that cliff
+  (`TestContinuousTradesITLForTTFT`, at 0.20) was moved to 0.22: the cliff is
+  a threshold (prefill stalls crossing 1% of gaps), and a few percent of
+  clock shifts which side of it a given sample lands on.
+
 ## Validation: held-out lengths, hard threshold
 
 `make validate` measures the real engine at prompt lengths **24/96/192/384 —

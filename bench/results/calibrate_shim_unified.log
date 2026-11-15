@@ -533,5 +533,5 @@ graph_reserve: making n_tokens a multiple of n_seqs - n_tokens = 513, n_seqs = 9
 sched_reserve:        CPU compute buffer size =   300.26 MiB
 sched_reserve: graph nodes  = 822
 sched_reserve: graph splits = 1
-sched_reserve: reserve took 4.42 ms, sched copies = 1
+sched_reserve: reserve took 4.56 ms, sched copies = 1
 quanta_shim: listening on /tmp/quanta-calibrate.sock (threads=3, seqs=9, n_ctx=2048, n_ctx_seq=2048, ignore_eos=0, unified=1)

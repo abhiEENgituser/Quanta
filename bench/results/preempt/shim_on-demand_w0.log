@@ -531,5 +531,5 @@ graph_reserve: reserving a graph for ubatch with n_tokens =  512, n_seqs =  8, n
 sched_reserve:        CPU compute buffer size =   300.25 MiB
 sched_reserve: graph nodes  = 822
 sched_reserve: graph splits = 1
-sched_reserve: reserve took 6.00 ms, sched copies = 1
+sched_reserve: reserve took 5.39 ms, sched copies = 1
 quanta_shim: listening on /tmp/quanta-preempt.sock (threads=3, seqs=8, n_ctx=2048, n_ctx_seq=2048, ignore_eos=1, unified=1)

@@ -1,20 +1,20 @@
-# governor=performance load=2.44 2.10 1.56 1/1676 224089
+# governor=performance load=3.04 3.11 2.73 1/1129 167614
 
-=== quanta-bench: rate=0.20 req/s window=7m42s ===
+=== quanta-bench: rate=0.20 req/s window=7m36s ===
 requests: sent=100 ok=100 failed=0 recorded=94
-cpu MHz during run: mean=0 min=400
-throughput: 26.6 tokens/s across recorded window
+cpu MHz during run: mean=1783 min=400
+throughput: 26.9 tokens/s across recorded window
 finish: map[length:94]
-ttft   n=94    p50=1.071103s  p95=22.118399s p99=23.625727s max=23.822335s
-itl    n=12179 p50=57.087ms   p95=70.079ms   p99=98.751ms   max=2.656255s
-e2e    n=94    p50=11.100159s p95=33.718271s p99=40.337407s max=41.582591s
-drift  n=94    p50=639µs      p95=1.023ms    p99=1.087ms    max=2.943ms
-drift: OK (first half 562.147µs, second half 589.232µs)
+ttft   n=94    p50=909.311ms  p95=13.778943s p99=17.399807s max=19.349503s
+itl    n=12179 p50=46.463ms   p95=67.007ms   p99=85.311ms   max=2.107391s
+e2e    n=94    p50=7.303167s  p95=25.509887s p99=32.505855s max=32.882687s
+drift  n=94    p50=639µs      p95=1.023ms    p99=1.151ms    max=2.239ms
+drift: OK (first half 575.563µs, second half 602.464µs)
 
 --- server-side (/v1/metrics; accumulates since quantad start) ---
-{"e2e":{"Count":100,"P50":9379839000,"P95":33718271000,"P99":40337407000,"P999":41582591000,"Max":41582591000,"Saturated":0},"itl":{"Count":12619,"P50":56959000,"P95":70015000,"P99":111039000,"P999":1902591000,"Max":2656255000,"Saturated":0},"ttft":{"Count":100,"P50":1060863000,"P95":22118399000,"P99":23625727000,"P999":23822335000,"Max":23822335000,"Saturated":0},"ttft_prefill":{"Count":100,"P50":968191000,"P95":1940479000,"P99":2189311000,"P999":2654207000,"Max":2654207000,"Saturated":0},"ttft_queue_wait":{"Count":100,"P50":46719000,"P95":20676607000,"P99":21479423000,"P999":22806527000,"Max":22806527000,"Saturated":0}}
+{"e2e":{"Count":100,"P50":6975487000,"P95":25509887000,"P99":32505855000,"P999":32882687000,"Max":32882687000,"Saturated":0},"itl":{"Count":12619,"P50":45055000,"P95":66687000,"P99":85311000,"P999":1726463000,"Max":2107391000,"Saturated":0},"ttft":{"Count":100,"P50":888319000,"P95":13778943000,"P99":17399807000,"P999":19349503000,"Max":19349503000,"Saturated":0},"ttft_prefill":{"Count":100,"P50":821759000,"P95":1754111000,"P99":2089983000,"P999":2107391000,"Max":2107391000,"Saturated":0},"ttft_queue_wait":{"Count":100,"P50":19903000,"P95":12050431000,"P99":16498687000,"P999":17612799000,"Max":17612799000,"Saturated":0}}
 
 
 --- server-side (/v1/sched; memory and preemption, as of the last tick) ---
-{"active":1,"queued":0,"kv":{"Blocks":64,"Used":19,"Free":45,"Seqs":1,"Tokens":301,"Slack":3},"occupancy":{"Seconds":482.93986837899894,"Active":839.915770009003,"Reserved":226739.80207987217,"Written":141334.53694716893},"preemption":{"Preempted":0,"Recomputes":0,"RecomputedTokens":0,"RecomputeTime":0}}
+{"active":0,"queued":0,"kv":{"Blocks":64,"Used":0,"Free":64,"Seqs":0,"Tokens":0,"Shared":0,"Slack":0},"occupancy":{"Seconds":476.64366858900036,"Active":713.2945200679972,"Reserved":193006.05333153487,"Written":119553.64807789386},"preemption":{"Preempted":0,"Recomputes":0,"RecomputedTokens":0,"RecomputeTime":0},"prefix":{"Lookups":0,"Hits":0,"PromptTokens":0,"HitTokens":0,"Retained":0,"Evicted":0,"Trimmed":0}}
 

@@ -210,15 +210,17 @@ memory. Capacity is throughput at 0.6 req/s; latency is at 0.25 req/s.
 
 | shared prefix | cache | holders | capacity tok/s | TTFT p50 | TTFT p99 | ITL p99 | prompt tokens from cache |
 |---|---|---|---|---|---|---|---|
-| any | off | – | 43.4 | 1185 ms | 24.0 s | 1195 ms | 0 |
-| 64 | on | 0 | 54.2 | 679 ms | 4.8 s | 609 ms | 37.7% |
-| 64 | on | 2 | 54.2 | 603 ms | 4.8 s | 592 ms | 50.0% |
-| 96 | on | 0 | 63.4 | 399 ms | 1.4 s | 349 ms | 54.7% |
-| 96 | on | 2 | 63.4 | 346 ms | 0.85 s | 341 ms | 75.0% |
+| any | off | – | 46.3 | 1108 ms | 18.3 s | 1099 ms | 0 |
+| 64 | on | 0 | 56.9 | 648 ms | 3.2 s | 585 ms | 37.1% |
+| 64 | on | 2 | 56.9 | 589 ms | 3.2 s | 585 ms | 50.0% |
+| 96 | on | 0 | 65.6 | 387 ms | 1.3 s | 337 ms | 53.6% |
+| 96 | on | 2 | 65.6 | 337 ms | 0.73 s | 320 ms | 75.0% |
+
+(Fitted 2026-11-13, one session for all three cost-model phases.)
 
 - **This is the first Phase 4 change that raises throughput.** Prefill is the
-  bottleneck, and the cache removes prefill: +46% capacity at a 96-token
-  prefix. TTFT p99 drops 28×, and ITL p99 drops too, because each admission
+  bottleneck, and the cache removes prefill: +42% capacity at a 96-token
+  prefix. TTFT p99 drops 25×, and ITL p99 drops too, because each admission
   stalls the batch for a shorter prefill.
 - **Holders matter below capacity, not at it.** At 0.25 req/s the engine
   often empties, and without a holder the prefix dies with its last request.
@@ -226,13 +228,45 @@ memory. Capacity is throughput at 0.6 req/s; latency is at 0.25 req/s.
 - **Limits:**
   - only prompts are cached, not generated tokens;
   - a hit is priced by the continuation prefill model, which step 4 found
-    underprices long starts (recalibrated in 6c);
-  - **none of this has run on the real engine yet.** The check is written
-    (`make bench-prefix`: cache off vs on, `-verify` on, beside the
-    simulator; plus `TestPrefixHitTextMatchesUncached` in the shim suite).
-    Both run later, on a quiet machine, together with the quiet rerun of
-    `make bench-preempt`. Until then the table above is the cost model's
-    prediction, not a measurement.
+    underprices long starts. The real run below prices a hit about 25%
+    too high rather than too low, so no recalibration was needed for this
+    claim;
+  - capacity (past saturation) is the simulator's claim: the real run below
+    is at 0.2 req/s, below capacity.
+
+### On the real engine
+
+`make bench-prefix` (2026-11-13, quiet machine, `bench/results/prefix/`):
+the same 105-token prompt on every request, 100 requests at 0.2 req/s, seed 1,
+8 sequences + 2 holders, a 2048-token pool, `-verify` on, cache off then on,
+each beside the simulator on the same workload.
+
+| cache | side | tok/s | TTFT p50 | TTFT p99 | ITL p99 | prompt tokens from cache |
+|---|---|---|---|---|---|---|
+| off | real | 27.0 | 947 ms | 2945 ms | 955 ms | 0 |
+| off | sim | 26.9 | 899 ms | 2988 ms | 892 ms | 0 |
+| on | real | 27.0 | 117 ms | 220 ms | 93 ms | 90.5% |
+| on | sim | 27.0 | 147 ms | 256 ms | 77 ms | 90.5% |
+
+- **Correct, and used:** 99 of 100 lookups hit (the first has nothing to hit),
+  9504 of 10500 prompt tokens came from cache, zero bookkeeping drift with
+  forks and holders checked against llama.cpp every tick, every request
+  finished.
+- **The saving is real:** TTFT p50 falls 8× (947 → 117 ms) and p99 13×
+  (2945 → 220 ms). The ITL p99 falls 10× too: each admission stalled the
+  running batch for a ~0.9 s prefill, and now stalls it for ~0.1 s.
+- **The hit rate is exact** (90.5% both sides): block hashing and the
+  simulator's accounting agree. The simulator **overprices a hit by ~25%**
+  on the median (147 vs 117 ms) and 16% at p99 (256 vs 220): conservative, so the capacity predictions above
+  are, if anything, low.
+- **Throughput is identical on purpose.** 0.2 req/s is below capacity, so
+  both runs serve everything that arrives. The capacity gain is the
+  simulator's prediction; a real run past saturation (0.4–0.6 req/s, where
+  tails are clamped at 60 s) would test it. Not run.
+- **One request only (100 requests with one prompt, so one prefix)** exercises
+  the best case: every lookup after the first hits and nothing is evicted
+  (0 evictions, 1 retained). Several prefixes with fewer holders, which
+  evicts, is simulated (the 4-group run) but not run on the real engine.
 
 ## Throughput and tail against KV capacity (step 7a)
 
@@ -249,44 +283,44 @@ four ways to spend the same pool on the same workload:
   three see the same requests.
 
 Capacity is throughput at 0.60 req/s (past every configuration's limit); the
-tail is TTFT p99 at 0.25 req/s. Medians of 3 seeds, tok/s:
+tail is TTFT p99 at 0.25 req/s. Medians of 3 seeds, fitted 2026-11-13 with all
+three cost-model phases (split, batch, unified) in one session, tok/s:
 
 | pool | split | reserve | on-demand | on-demand + prefix cache |
 |---|---|---|---|---|
-| 512 | 29.0 | 31.1 | 33.1 | 42.7 |
-| 768 | 37.2 | 39.9 | 36.3 | 49.9 |
-| 1024 | 37.2 | 38.4 | 39.5 | 54.9 |
-| 1536 | 43.3 | 42.8 | 42.1 | 62.0 |
-| 2048 | 43.3 | 43.2 | 43.0 | 63.0 |
+| 512 | 31.9 | 32.0 | 33.4 | 43.7 |
+| 768 | 38.8 | 40.6 | 37.2 | 51.4 |
+| 1024 | 38.8 | 39.6 | 40.7 | 56.8 |
+| 1536 | 44.8 | 44.5 | 44.2 | 64.3 |
+| 2048 | 44.8 | 46.0 | 45.9 | 65.1 |
 
 TTFT p99 at 0.25 req/s, seconds ("sat" = seeds of 3 that hit the 60 s
 histogram ceiling, so the value is clamped, not measured):
 
 | pool | split | reserve | on-demand | on-demand + prefix cache |
 |---|---|---|---|---|
-| 512 | 60 (sat 3) | 60 (sat 3) | 60 (sat 3) | 31.6 |
-| 768 | 46 (sat 2) | 35.6 | 49 (sat 3) | 11.7 |
-| 1024 | 46 (sat 2) | 39 (sat 2) | 33.2 | 5.7 |
-| 1536 | 24.8 | 24.7 | 27 (sat 2) | 0.9 |
-| 2048 | 24.8 | 24.0 | 23.1 (sat 1) | 0.8 |
+| 512 | 60 (sat 3) | 60 (sat 3) | 60 (sat 3) | 28.8 |
+| 768 | 40.3 | 33.3 | 46.5 (sat 3) | 10.3 |
+| 1024 | 40.3 | 35.1 | 30.4 | 5.3 |
+| 1536 | 21.6 | 20.9 | 22.4 | 0.8 |
+| 2048 | 21.6 | 18.3 | 17.4 (sat 1) | 0.7 |
 
 What it says:
 
 - **On this workload, memory policy alone moves throughput only a little.**
-  Split, reserve and on-demand sit within about 15% of each other at the
-  smallest pool, within 10% from 768 up, and tie at 1536–2048. Seeds spread
-  by about 1 tok/s, so gaps of 2–4 tok/s are real in the simulator, but
-  small next to the cache's. The workload is prefill-bound: giving requests more or less KV
-  changes how many are in flight (a pool of 2048 holds 6.3 reserved vs 4.0
-  split), not how fast the engine prefills.
-- **The prefix cache is the only line that separates:** +46% capacity over
-  reserve at 2048 and +29% over on-demand even at 512, because it removes
-  prefill work. Its tail is lower
-  by 1–2 orders of magnitude from 1024 up.
-- **Tight pools hurt on-demand:** at 768 it is 9% below reserve (36.3 vs
-  39.9) and preempts 146 times per 1000 requests. The price shows in panel (c);
-  prefix-cache runs preempt more at small pools (probably because more
-  requests fit, which was not tested) and fall to ~0 at 2048.
+  Split, reserve and on-demand sit within about 5% of each other from 1024 up
+  (45–46 tok/s at 2048) and within 9% below that: at 768, on-demand is 8%
+  under reserve. Seeds spread by about 1 tok/s. The workload is prefill-bound:
+  giving requests more or less KV changes how many are in flight (a pool of
+  2048 holds 6.3 reserved vs 4.0 split), not how fast the engine prefills.
+- **The prefix cache is the only line that separates:** +42% capacity over
+  reserve at 2048 and +31% over on-demand even at 512, because it removes
+  prefill work. Its tail is lower by 1–2 orders of magnitude from 1024 up.
+- **Tight pools hurt on-demand:** at 768 it is 8% below reserve (37.2 vs
+  40.6) and preempts 146 times per 1000 requests; at 512, 291. The price shows
+  in panel (c); prefix-cache runs preempt more at small pools (578 at 512;
+  probably because more requests fit, which was not tested) and fall to ~0 at
+  2048.
 - **Small pools saturate everyone at 0.25 req/s.** At 512 every non-cache
   configuration hits the 60 s ceiling: that load is past what a 512-token
   pool can serve.
@@ -298,12 +332,13 @@ Caveats specific to this sweep:
 - **Exact output lengths only.** Real clients send a cap, and reserve is much
   worse under a cap (see "What the simulator says"): this sweep deliberately
   keeps Phase 3's workload.
-- **The split and unified prices come from calibrations taken on different
-  days.** The few-percent gaps between split, reserve and on-demand are
-  inside that drift. Step 7b recalibrates all three in one session and reruns
-  this sweep; until then read those three lines as tied.
-- **The prefix-cache line is a prediction**, not a measurement, until the
-  real-engine run (`make bench-prefix`).
+- **The split and unified prices now come from one session**, so the gaps
+  between split, reserve and on-demand are policy, not calibration drift.
+  (The first sweep, on prices from different days, put all three within
+  15%; the one-session fit moved every capacity up 2–6% and left the shape
+  unchanged.)
+- **The prefix-cache line is a prediction at capacity.** The real run covers
+  the below-capacity part (previous section): hits, correctness and TTFT.
 
 ## Where these claims end
 
@@ -328,7 +363,9 @@ Caveats specific to this sweep:
 
 ## On the real engine
 
-`make bench-preempt` (2026-11-06, artefacts in `bench/results/preempt/`):
+`make bench-preempt`, run twice on 2026-11-06 (browser open) and 2026-11-13
+(quiet machine: AC power, battery full, governor `performance`, browser and
+chat apps closed). Artefacts in `bench/results/preempt/` are the quiet run.
 
 - **Engine:** a unified shim with 8 sequences and 2048 cells, EOS ignored.
 - **Pool:** `quantad` accounts for 1024 tokens, so the block manager runs out
@@ -337,35 +374,47 @@ Caveats specific to this sweep:
   recorded. 105-token prompts, outputs uniform in 16–256.
 - **`-verify` on:** every tick checks every sequence's positions against
   llama.cpp.
-- **Simulator:** the same workload, priced by the cost model.
-- **Conditions:** performance governor and AC power, but **a browser was
-  open**. It competes for the engine's cores, memory bandwidth and power
-  budget, so the latency columns carry that noise. Correctness and the
-  preemption rate don't depend on it. Rerun quiet to replace the latencies.
+- **Simulator:** the same workload, priced by the cost model fitted the same
+  session (`make calibrate`, then `make validate`: churn net of control
+  −3.8% prefill, −4.9% steps).
+
+Quiet run:
 
 | memory | side | tok/s | TTFT p50 | TTFT p99 | ITL p50 | ITL p99 | preempt /1k | recompute share |
 |---|---|---|---|---|---|---|---|---|
-| reserve | real | 26.6 | 1071 ms | 23.6 s | 57 ms | 111 ms | 0 | 0 |
-| reserve | sim | 26.8 | 940 ms | 15.6 s | 55 ms | 78 ms | 0 | 0 |
-| on-demand w0 | real | 26.8 | 1366 ms | ≥ 60 s (4 saturated) | 65 ms | 2138 ms | 470 | 12.1% |
-| on-demand w0 | sim | 26.9 | 964 ms | 42.8 s | 56 ms | 1909 ms | 450 | 10.3% |
+| reserve | real | 26.9 | 909 ms | 17.4 s | 45 ms | 85 ms | 0 | 0 |
+| reserve | sim | 26.9 | 921 ms | 13.7 s | 52 ms | 75 ms | 0 | 0 |
+| on-demand w0 | real | 26.9 | 1037 ms | 49.6 s | 59 ms | 1954 ms | 450 | 10.8% |
+| on-demand w0 | sim | 26.9 | 940 ms | 30.1 s | 54 ms | 1760 ms | 390 | 8.9% |
 
-- **Correctness: zero drift.** 47 real preemptions, 47 recomputes and 6119
-  tokens re-prefilled, with bookkeeping checked against llama.cpp after every
-  tick. All 94 recorded requests ended by length, and none failed.
-- **The preemption rate is predicted:** 470 real vs 450 simulated per 1000
-  requests. The recompute share is also close (12.1% vs 10.3%). A real
-  recompute averaged 130 tokens and 1.24 s.
-- **The policy's sign is predicted.** Throughput ties, because 0.2 req/s is
-  below capacity, so both serve what arrives. Without a watermark, on-demand
-  is worse on every latency tail, on both sides: TTFT p99, e2e, and an ITL p99
-  of ~2 s, which is a whole batch stalled behind a recompute. This 1024-pool,
-  w0 configuration is the thrash case from the table above; it was chosen to
-  exercise recompute as hard as possible, not to flatter it.
-- **The real tails are heavier than the simulated ones.** With 94 recorded
-  requests a p99 is close to the single worst request. Near thrash, a few
-  percent of extra recompute cost compounds through the queue: preempted
-  requests wait longer, so more arrive, so there is more pressure. The clock
-  sampler also read a 9% lower mean during the on-demand run (2493 vs
-  2750 MHz). The comparison that settles tails takes the seed spread
-  `bench_policies.sh` uses, and a watermark run. That is step 7–8 work.
+- **Correctness: zero drift, twice.** Quiet run: 45 real preemptions, 45
+  recomputes, 5937 tokens re-prefilled, bookkeeping checked against llama.cpp
+  after every tick. The earlier run: 47 preemptions, 6119 tokens, same result.
+  Every recorded request ended by length in both runs (94 of 94), and none
+  failed.
+- **The preemption rate is predicted, with a bias:** real 450 and 470 per 1000
+  requests (quiet, browser-open) against 390 and 450 simulated. The simulator
+  is low by 4–13%. Recompute share is 10.8% vs 8.9% (quiet), 12.1% vs 10.3%
+  (browser-open). A real recompute averaged 132 tokens and 1.15 s.
+- **Medians and throughput match the simulator** (TTFT p50 within 12%, ITL p50
+  within 15%, throughput identical: 0.2 req/s is below capacity, so both
+  policies serve what arrives).
+- **The policy's sign is predicted.** Without a watermark, on-demand is worse
+  on every tail, real and simulated: TTFT p99 (49.6 s vs 17.4 s real), 8
+  requests over 60 s end to end, and an ITL p99 of ~2 s, which is the whole
+  batch stalled behind a recompute. This 1024-pool, w0 configuration is the
+  thrash case from the table above; it was chosen to exercise recompute as
+  hard as possible, not to flatter it.
+- **The real tail is heavier than the simulated one**, in both runs (49.6 vs
+  30.1 s here). With 94 recorded requests a p99 is close to the single worst
+  request, and near thrash a small underestimate of recompute cost compounds
+  through the queue: preempted requests wait longer, so more arrive, so there
+  is more pressure. The simulator underpredicting preemptions by ~10% is
+  enough to start that. A single seed cannot say how much of the gap is this
+  and how much is luck.
+- **An earlier explanation did not hold.** The browser-open run's heavier tail
+  was blamed on a 9% lower mean clock. In the quiet run the clock sampler
+  read the *opposite* difference (reserve 1783 MHz, on-demand 2079 MHz) with
+  the same tail pattern. The sampler averages every logical CPU, idle ones
+  included, so it is not a measure of engine speed; the tail gap is the
+  policy's, not the machine's.
