@@ -7,6 +7,7 @@
 package demo
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -82,7 +83,11 @@ type Side struct {
 // It empties the engine first, so this side starts cold: nothing cached by the
 // side before it, and nothing for the cache to hit on that this side did not
 // write itself.
-func RunSide(name string, be engine.Backend, clk clock.Clock, cfg sched.Config, prompts [][]int32) (Side, error) {
+//
+// ctx ends the run between ticks: a closed tab must not keep the engine busy
+// for a minute. Stopping leaves sequences in the engine; the next RunSide
+// empties it, so nothing needs cleaning up here.
+func RunSide(ctx context.Context, name string, be engine.Backend, clk clock.Clock, cfg sched.Config, prompts [][]int32) (Side, error) {
 	if err := emptyEngine(be); err != nil {
 		return Side{}, fmt.Errorf("%s: clear engine: %w", name, err)
 	}
@@ -139,6 +144,9 @@ func RunSide(name string, be engine.Backend, clk clock.Clock, cfg sched.Config, 
 
 	stalled := 0
 	for s.QueueDepth() > 0 || s.ActiveCount() > 0 {
+		if err := ctx.Err(); err != nil {
+			return Side{}, fmt.Errorf("%s: %w", name, err)
+		}
 		if _, err := s.Tick(); err != nil {
 			return Side{}, fmt.Errorf("%s: %w", name, err)
 		}
@@ -166,12 +174,12 @@ type Result struct {
 }
 
 // Race runs the naive setup, then Quanta, on one engine.
-func Race(be engine.Backend, clk clock.Clock, prompts [][]int32, verify bool) (Result, error) {
-	naive, err := RunSide("naive", be, clk, Naive(verify), prompts)
+func Race(ctx context.Context, be engine.Backend, clk clock.Clock, prompts [][]int32, verify bool) (Result, error) {
+	naive, err := RunSide(ctx, "naive", be, clk, Naive(verify), prompts)
 	if err != nil {
 		return Result{}, err
 	}
-	quanta, err := RunSide("quanta", be, clk, Quanta(verify), prompts)
+	quanta, err := RunSide(ctx, "quanta", be, clk, Quanta(verify), prompts)
 	if err != nil {
 		return Result{}, err
 	}

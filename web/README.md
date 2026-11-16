@@ -7,8 +7,8 @@ with Vite. No framework.
 ## Run it
 
 ```
-# once, and after any change to the page
-cd web && npm install && npm run build
+# once, and after any change to the page: builds the server, the simulator and the page
+make demo-build
 
 # from the repo root: the shim, then the demo server (see cmd/quanta-demo/main.go)
 taskset -c 0-2 ./shim/build/quanta_shim -m models/qwen2.5-0.5b-q4km.gguf -s /tmp/quanta-demo.sock -t 3 -q 12 -c 2048 -U

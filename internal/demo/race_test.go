@@ -1,6 +1,8 @@
 package demo
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -49,7 +51,7 @@ func TestRaceOrderAndSharing(t *testing.T) {
 	be, clk := synth(t)
 	prompts := sharedPrompts(6, 40, 10)
 
-	r, err := Race(be, clk, prompts, true)
+	r, err := Race(context.Background(), be, clk, prompts, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +91,7 @@ func TestRaceNoSharedPromptNoHits(t *testing.T) {
 	be, clk := synth(t)
 	// Unique from the first token: the honest trivia case. Nothing to reuse.
 	prompts := sharedPrompts(4, 0, 50)
-	r, err := Race(be, clk, prompts, true)
+	r, err := Race(context.Background(), be, clk, prompts, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +131,7 @@ func TestEndOfTextIsNotShown(t *testing.T) {
 	const answer = 5
 	wrapped := eotBackend{Backend: be, n: answer, seen: map[engine.SeqID]int{}}
 
-	side, err := RunSide("naive", wrapped, clk, Naive(true), sharedPrompts(3, 0, 40))
+	side, err := RunSide(context.Background(), "naive", wrapped, clk, Naive(true), sharedPrompts(3, 0, 40))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +146,25 @@ func TestEndOfTextIsNotShown(t *testing.T) {
 		if strings.Contains(text.String(), "<|im_end|>") {
 			t.Fatalf("user %d shows the end-of-text marker: %q", i, text.String())
 		}
+	}
+}
+
+// A closed tab must stop the race: the engine is held for the whole run, and
+// every other request is told "busy" until it ends.
+func TestRaceStopsWhenCancelled(t *testing.T) {
+	be, clk := synth(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := Race(ctx, be, clk, sharedPrompts(4, 40, 10), true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	// The engine is still usable afterwards. (A cancel before the first tick
+	// leaves nothing in the engine, so this does not exercise the reset of a
+	// run stopped midway; RunSide empties every sequence at its start.)
+	if _, err := Race(context.Background(), be, clk, sharedPrompts(4, 40, 10), true); err != nil {
+		t.Fatalf("race after a cancelled one: %v", err)
 	}
 }
 

@@ -77,7 +77,9 @@ export function html() {
 
 // ---- state -------------------------------------------------------------------
 
-const view = { data: null, end: 0, t: 0, playing: false, raf: 0, stamp: 0, rows: { naive: [], quanta: [] } }
+// meta says which template and how many users THIS race ran, captured when it
+// started: the tab selected later says nothing about the race on screen.
+const view = { data: null, meta: null, end: 0, t: 0, playing: false, raf: 0, stamp: 0, rows: { naive: [], quanta: [] } }
 let current = 'support'
 
 const SIDES = [
@@ -227,8 +229,10 @@ function summarize(d) {
   // Naive prefills every prompt in full; Quanta prefills what the cache did not
   // supply. Prefill costs time too, which is why "answer tokens / s" (answers
   // over the whole run) rises with the cache without the model decoding faster.
+  // Same denominator as the percentage above: the scheduler's own count, which
+  // also includes prompts looked up again after a preemption.
   const promptTokens = d.naive.users.reduce((n, u) => n + u.prompt_tokens, 0)
-  const prefilled = promptTokens - p.HitTokens
+  const prefilled = p.Lookups ? p.PromptTokens - p.HitTokens : promptTokens
   const row = (label, a, b) => `<tr><td>${label}</td><td>${a}</td><td>${b}</td></tr>`
   $('#race-table').innerHTML =
     `<thead><tr><th></th><th>Naive</th><th>Quanta</th></tr></thead><tbody>` +
@@ -261,8 +265,9 @@ function summarize(d) {
 // ---- loading a race ----------------------------------------------------------
 
 // load shows a race, from a live run or from a saved file.
-export function load(data, { autoplay = true } = {}) {
+export function load(data, { autoplay = true, meta = null } = {}) {
   view.data = data
+  view.meta = meta
   view.end = Math.max(data.naive.wall_ms, data.quanta.wall_ms, 1)
   view.t = 0
   buildSides(data)
@@ -277,11 +282,11 @@ export function load(data, { autoplay = true } = {}) {
 }
 
 function save() {
-  const meta = { template: current, title: TEMPLATES[current].title, users: view.data.naive.users.length }
+  const meta = view.meta || { template: 'race', title: 'Race', users: view.data.naive.users.length }
   const blob = new Blob([JSON.stringify({ meta, ...view.data }, null, 1)], { type: 'application/json' })
   const a = document.createElement('a')
   a.href = URL.createObjectURL(blob)
-  a.download = `quanta-race-${current}.json`
+  a.download = `quanta-race-${meta.template}.json`
   a.click()
   setTimeout(() => URL.revokeObjectURL(a.href), 1000)
 }
@@ -295,8 +300,13 @@ function pick(id) {
   $('#race-blurb').textContent = t.blurb
   $('#race-system').value = t.system
   $('#race-questions').value = t.questions.join('\n')
-  // Trivia has no system prompt, so there is nothing to share.
-  $('#race-share').disabled = t.system === ''
+  syncShare()
+}
+
+// With no system prompt there is nothing to share. Follows what is in the
+// box, not the template picked: a prompt typed into Trivia must be shareable.
+function syncShare() {
+  $('#race-share').disabled = $('#race-system').value.trim() === ''
 }
 
 export async function init({ backend }) {
@@ -306,6 +316,7 @@ export async function init({ backend }) {
   }
   $$('.template-tab').forEach((b) => b.addEventListener('click', () => pick(b.dataset.template)))
   pick('support')
+  $('#race-system').addEventListener('input', syncShare)
 
   $('#race-users').addEventListener('input', () => ($('#race-users-out').textContent = $('#race-users').value))
   $('#race-play').addEventListener('click', () => (view.playing ? pause() : play()))
@@ -326,7 +337,7 @@ export async function init({ backend }) {
       $('#race-tag').textContent = 'Recorded replay'
       if (saved.meta) $('#race-blurb').textContent = `Recorded: ${saved.meta.title}, ${saved.meta.users} users.`
       status('This copy has no live engine. Showing a recorded race: each side really ran alone on the model.')
-      load(saved, { autoplay: false })
+      load(saved, { autoplay: false, meta: saved.meta || null })
     } else {
       $('#race-tag').textContent = 'No data'
       $('#race-empty').textContent = 'This copy has no live engine and no recorded race attached.'
@@ -340,6 +351,13 @@ export async function init({ backend }) {
     const questions = lines($('#race-questions').value)
     if (!questions.length) return status('Add at least one question.', true)
 
+    const users = Number($('#race-users').value)
+    // Questions cycle when there are fewer than users, so two users can send
+    // the same prompt, and the cache will hit even with sharing off.
+    const repeats = questions.length < users ? ` ${users - questions.length} users repeat a question, so they share a full prompt.` : ''
+    // Which race this is, fixed now: the tab clicked while it runs is not it.
+    const meta = { template: current, title: TEMPLATES[current].title, users }
+
     pause()
     $('#race-run').disabled = true
     document.dispatchEvent(new CustomEvent('race:busy', { detail: true }))
@@ -348,14 +366,14 @@ export async function init({ backend }) {
       const data = await runRace({
         system: $('#race-system').value.trim(),
         questions,
-        users: Number($('#race-users').value),
+        users,
         share_system: $('#race-share').checked && !$('#race-share').disabled,
       })
       const shared = data.shared_tokens
         ? `${data.shared_tokens} system tokens, shared by every user`
         : 'no shared system prompt, so nothing can be shared'
-      status(`${shared}. Answers are capped at ${data.max_tokens} tokens.`)
-      load(data)
+      status(`${shared}. Answers are capped at ${data.max_tokens} tokens.${repeats}`)
+      load(data, { meta })
     } catch (e) {
       status('The race did not run: ' + e.message, true)
     } finally {

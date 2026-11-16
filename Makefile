@@ -64,6 +64,13 @@ bench-single:
 build:
 	go build ./...
 
+# The demo: its server and the simulator it runs land in bench/bin, the page
+# in web/dist. Then start the shim and the server (see web/README.md).
+demo-build:
+	go build -o bench/bin/quanta-demo ./cmd/quanta-demo
+	go build -o bench/bin/quanta-sim ./cmd/quanta-sim
+	cd web && npm install && npm run build
+
 test: lint-clock
 	go test -race ./...
 

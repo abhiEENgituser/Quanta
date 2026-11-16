@@ -15,3 +15,6 @@ Notes and Commands/
 
 # editor
 .vscode/
+
+# bench harness binaries (built by bench_single.sh)
+bench/bin/

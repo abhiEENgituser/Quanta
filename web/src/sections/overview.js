@@ -253,7 +253,14 @@ export function init({ backend }) {
   // A race needs the whole machine for its timings; the simulator waits.
   document.addEventListener('race:busy', (e) => {
     raceRunning = e.detail
-    if (!raceRunning) schedule()
+    if (raceRunning) {
+      // Drop any run in flight or waiting: it would compete with the race.
+      clearTimeout(timer)
+      controller?.abort()
+      status('Paused while a race runs: both need the CPU.')
+    } else {
+      schedule()
+    }
   })
 
   run()

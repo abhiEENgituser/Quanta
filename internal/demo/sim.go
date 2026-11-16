@@ -10,6 +10,13 @@ import (
 	"sync"
 )
 
+// Every simulator run is the same seeded thousand requests, so the same
+// sliders always give the same numbers. The page reports both.
+const (
+	SimSeed     = 1
+	SimRequests = 1000
+)
+
 // SimParams are the workload and machine the page's sliders describe.
 type SimParams struct {
 	PromptTokens int     `json:"prompt_tokens"`
@@ -79,7 +86,7 @@ func (p SimParams) common(params string) []string {
 		"-shared-prefix", strconv.Itoa(p.SharedPrefix),
 		"-out-min", strconv.Itoa(min(16, p.OutMax)),
 		"-out-max", strconv.Itoa(p.OutMax),
-		"-seed", "1", "-requests", "1000", "-csv",
+		"-seed", strconv.Itoa(SimSeed), "-requests", strconv.Itoa(SimRequests), "-csv",
 	}
 }
 

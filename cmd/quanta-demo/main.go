@@ -21,7 +21,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/abhiEENgituser/Quanta/internal/clock"
@@ -43,9 +42,32 @@ type server struct {
 
 	// One thing at a time: a race needs the whole machine for its timings to
 	// mean anything, so a simulator run, which also burns CPU, waits its turn
-	// instead of overlapping one.
-	mu sync.Mutex
+	// instead of overlapping one. A one-slot semaphore, not a mutex, so a
+	// waiter can give up when its client goes away.
+	engine chan struct{}
 }
+
+// busyWait is how long a request waits for the engine before giving up. Long
+// enough for a simulator run (a fraction of a second) to finish, far shorter
+// than a race: a slider dragged during a race is told so quickly.
+const busyWait = 3 * time.Second
+
+// acquire takes the engine, waiting up to busyWait. It returns false if the
+// wait ran out or the caller went away; check ctx.Err() to tell which.
+func (s *server) acquire(ctx context.Context) bool {
+	t := time.NewTimer(busyWait)
+	defer t.Stop()
+	select {
+	case s.engine <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *server) release() { <-s.engine }
 
 // raceRequest is what the page sends: the prompt the user edited (or picked
 // from a template), how many users, and whether they share the system turn.
@@ -69,7 +91,7 @@ func main() {
 	webDir := flag.String("web", "web/dist", "the built page (cd web && npm run build)")
 	simBin := flag.String("sim", "bench/bin/quanta-sim", "quanta-sim binary, for the simulator panel")
 	params := flag.String("params", "internal/engine/costmodel/params.json", "cost model quanta-sim reads")
-	verify := flag.Bool("verify", true, "check KV bookkeeping against the engine on every tick, both sides (costs one call per sequence per tick)")
+	verify := flag.Bool("verify", false, "check KV bookkeeping against the engine on every tick, both sides. Off by default: it adds socket calls per tick, and the Quanta side (with its cache holders) pays more of them, so the timings would include bookkeeping a production server would not run")
 	flag.Parse()
 
 	c, err := shim.Dial(*socket)
@@ -91,7 +113,7 @@ func main() {
 		log.Fatalf("quanta-demo: shim n_ctx %d < %d: start it with -c %d", info.NCtx, demo.Ctx, demo.Ctx)
 	}
 
-	srv := &server{be: c, clk: clock.Real{}, verify: *verify, params: *params}
+	srv := &server{be: c, clk: clock.Real{}, verify: *verify, params: *params, engine: make(chan struct{}, 1)}
 	if _, err := os.Stat(*simBin); err == nil {
 		srv.simBin = *simBin
 	} else {
@@ -133,22 +155,30 @@ func (s *server) handleSim(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if !s.mu.TryLock() {
-		http.Error(w, "busy: a race is running", http.StatusConflict)
+	// The page aborts a slider's request when the next one follows it, so the
+	// new request often arrives while the old run is still unwinding. Waiting
+	// (not failing) is what makes dragging a slider quiet.
+	if !s.acquire(r.Context()) {
+		if r.Context().Err() == nil {
+			http.Error(w, "busy: a race is running", http.StatusConflict)
+		}
 		return
 	}
-	defer s.mu.Unlock()
+	defer s.release()
 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	stages, err := demo.RunSim(ctx, s.simBin, s.params, p)
 	if err != nil {
+		if r.Context().Err() != nil {
+			return // the page moved on; nobody is waiting for this answer
+		}
 		log.Printf("quanta-demo: sim failed: %v", err)
 		http.Error(w, "simulation failed: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{"seed": 1, "requests": 1000, "stages": stages})
+	_ = json.NewEncoder(w).Encode(map[string]any{"seed": demo.SimSeed, "requests": demo.SimRequests, "stages": stages})
 }
 
 func (s *server) handleRace(w http.ResponseWriter, r *http.Request) {
@@ -165,19 +195,29 @@ func (s *server) handleRace(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "need at least one question", http.StatusBadRequest)
 		return
 	}
-	if !s.mu.TryLock() {
-		http.Error(w, "busy: the engine is running something else", http.StatusConflict)
+	// Waits briefly: a simulator run in flight (the page fires one on load)
+	// should not make the first race click fail.
+	if !s.acquire(r.Context()) {
+		if r.Context().Err() == nil {
+			http.Error(w, "busy: the engine is running something else", http.StatusConflict)
+		}
 		return
 	}
-	defer s.mu.Unlock()
+	defer s.release()
 
 	prompts, shared, err := demo.Prompts(s.be, req.System, req.Questions, req.Users, req.ShareSystem)
 	if err != nil {
 		http.Error(w, "tokenize: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	res, err := demo.Race(s.be, s.clk, prompts, s.verify)
+	// The request's context ends the race when the client goes away: a closed
+	// or reloaded tab must not hold the engine for the rest of a minute-long run.
+	res, err := demo.Race(r.Context(), s.be, s.clk, prompts, s.verify)
 	if err != nil {
+		if r.Context().Err() != nil {
+			log.Printf("quanta-demo: race stopped: the client went away")
+			return
+		}
 		log.Printf("quanta-demo: race failed: %v", err)
 		code := http.StatusBadGateway
 		if errors.Is(err, sched.ErrTooLong) {
