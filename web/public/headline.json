@@ -1,0 +1,49 @@
+{
+  "cards": [
+    {
+      "title": "Prefix cache",
+      "value": "90.5%",
+      "label": "of prompt tokens came from the cache instead of a prefill",
+      "badge": "measured",
+      "source": "bench/results/prefix/cache_on.json",
+      "tone": "green",
+      "icon": "layers"
+    },
+    {
+      "title": "First word",
+      "value": "947 → 117 ms",
+      "label": "median time to first token, cache off → on, same workload",
+      "badge": "measured",
+      "source": "bench/results/prefix/",
+      "tone": "blue",
+      "icon": "race"
+    },
+    {
+      "title": "Swap vs recompute",
+      "value": "433–1,753×",
+      "label": "cheaper to swap a sequence's KV out and back than to recompute its prefill",
+      "badge": "measured",
+      "source": "bench/results/swapbench.csv",
+      "tone": "yellow",
+      "icon": "check"
+    },
+    {
+      "title": "Capacity",
+      "value": "+42%",
+      "label": "throughput at a 2,048-token KV pool with the prefix cache (3-seed mean)",
+      "badge": "simulated",
+      "source": "bench/results/sim/kv_sweep.csv",
+      "tone": "coral",
+      "icon": "grid"
+    },
+    {
+      "title": "Correctness",
+      "value": "0",
+      "label": "bookkeeping drift across 45 preemptions and their recomputes",
+      "badge": "measured",
+      "source": "bench/results/preempt/",
+      "tone": "green",
+      "icon": "check"
+    }
+  ]
+}

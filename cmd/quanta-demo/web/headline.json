@@ -1,0 +1,34 @@
+{
+  "cards": [
+    {
+      "value": "90.5%",
+      "label": "of prompt tokens came from the prefix cache instead of a prefill",
+      "badge": "measured",
+      "source": "bench/results/prefix/cache_on.json"
+    },
+    {
+      "value": "947 → 117 ms",
+      "label": "median time to first token, cache off → on, same workload",
+      "badge": "measured",
+      "source": "bench/results/prefix/"
+    },
+    {
+      "value": "433–1,753×",
+      "label": "cheaper to swap a sequence's KV out and back than to recompute its prefill",
+      "badge": "measured",
+      "source": "bench/results/swapbench.csv"
+    },
+    {
+      "value": "+42%",
+      "label": "throughput at a 2,048-token KV pool with the prefix cache (3-seed mean)",
+      "badge": "simulated",
+      "source": "bench/results/sim/kv_sweep.csv"
+    },
+    {
+      "value": "0",
+      "label": "bookkeeping drift across 45 preemptions and their recomputes",
+      "badge": "measured",
+      "source": "bench/results/preempt/"
+    }
+  ]
+}

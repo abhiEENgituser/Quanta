@@ -1,0 +1,125 @@
+/* What the wiring adds on top of base.css (the design from the UI draft).
+   Loaded after base.css, so equal-specificity rules here win. */
+
+/* ---- shared ---- */
+.live-dot.is-off { background: var(--subtle); box-shadow: 0 0 0 4px rgba(128, 138, 132, 0.16); }
+.is-error { color: var(--coral) !important; }
+button:disabled, input:disabled { opacity: 0.45; cursor: not-allowed; }
+.inline-link { color: var(--blue); }
+code { white-space: nowrap; }
+
+/* Simple shows plain-language captions; Expert shows the formulas and numbers. */
+.simple-only { display: block; }
+.expert-mode .simple-only { display: none; }
+.expert-block { display: none; }
+.expert-mode .expert-block { display: block; }
+.formula-chip { padding: 5px 8px; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); font-size: 9px; }
+
+/* ---- headline cards ---- */
+.metric-grid { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+a.metric-card { display: block; color: inherit; min-height: 150px; transition: transform 180ms ease, border-color 180ms ease; }
+a.metric-card:hover { transform: translateY(-2px); border-color: var(--border-strong); }
+.metric-value { font-size: 26px; }
+.metric-caption { max-width: none; line-height: 1.4; }
+.metric-state.measured { color: var(--green); }
+.metric-state.simulated { color: var(--yellow); }
+.metric-source { margin-top: 8px; color: var(--subtle); font-family: "SFMono-Regular", Consolas, monospace; font-size: 9px; word-break: break-all; }
+
+/* ---- simulator ---- */
+.impact-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin: 16px 0 8px; }
+.impact-toolbar .legend { margin: 0; }
+.waterfall { padding-top: 30px; }
+.stage-list { height: 175px; }
+.stage-card { justify-content: flex-start; }
+.stage-plot { display: flex; flex: 1; align-items: flex-end; min-height: 0; }
+.stage-card .stage-bar { position: relative; min-height: 3px; }
+.stage-card .stage-val { position: absolute; bottom: 100%; left: 50%; padding-bottom: 3px; transform: translateX(-50%); color: var(--text); font-family: "SFMono-Regular", Consolas, monospace; font-size: 10px; font-weight: 600; white-space: nowrap; margin: 0; }
+.stage-card strong { margin-top: 8px; font-size: 10px; line-height: 1.25; white-space: normal; }
+.stage-card .stage-delta { display: block; margin-top: 3px; color: var(--subtle); font-size: 9px; }
+.stage-card .stage-delta.good { color: var(--green); }
+.stage-card .stage-delta.bad { color: var(--coral); }
+.impact-summary { margin: 14px 0 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+
+.preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 16px; }
+.chip { padding: 6px 10px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--muted); font-size: 10px; font-weight: 650; transition: color 180ms ease, border-color 180ms ease; }
+.chip:hover:not(:disabled) { color: var(--text); border-color: var(--border-strong); }
+.control-grid { margin-top: 14px; }
+.run-status { margin-top: 14px; }
+.control-note { margin: 12px 0 0; color: var(--subtle); font-size: 10px; line-height: 1.5; }
+
+.table-wrap { margin-top: 14px; overflow-x: auto; }
+.sim-table, .check-table { width: 100%; border-collapse: collapse; font-size: 10px; }
+.sim-table th, .sim-table td, .check-table th, .check-table td { padding: 8px 6px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.sim-table thead th, .check-table thead th { color: var(--subtle); font-size: 9px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
+.sim-table td, .check-table td { color: var(--text); font-family: "SFMono-Regular", Consolas, monospace; }
+.sim-table tbody th, .sim-table thead th:first-child, .check-table td:first-child, .check-table thead th:first-child { color: var(--muted); font-family: inherit; text-align: left; }
+
+/* ---- race ---- */
+.race-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 16px; margin-top: 16px; }
+.race-controls .control-field { min-width: 230px; }
+.race-controls .run-button { width: auto; padding: 10px 16px; }
+.race-status { min-height: 1.4em; margin: 10px 0 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.verdict { margin: 16px 0 12px; font-size: 15px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.45; }
+.verdict:empty { display: none; }
+
+.prompt-preview { margin: 18px 0 0; }
+.prompt-edit { margin-top: 10px; }
+.prompt-edit summary { color: var(--blue); font-size: 10px; cursor: pointer; }
+.prompt-edit label { display: block; margin-top: 10px; color: var(--muted); font-size: 10px; }
+.prompt-edit textarea { display: block; width: 100%; margin-top: 5px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font-family: inherit; font-size: 12px; line-height: 1.45; resize: vertical; }
+
+.race-stage { margin-top: 14px; }
+.scrub { width: 100%; margin: 8px 0 14px; accent-color: var(--green); }
+.race-sides { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.race-empty { grid-column: 1 / -1; padding: 22px 0; color: var(--muted); font-size: 12px; text-align: center; }
+.race-empty:empty { display: none; }
+.race-sides .race-side { padding: 0; border-top: 0; }
+.side-desc { margin: 4px 0 0; color: var(--muted); font-size: 10px; line-height: 1.4; }
+.side-gauges { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 10px 0; color: var(--muted); font-family: "SFMono-Regular", Consolas, monospace; font-size: 9px; }
+.side-gauges b { color: var(--text); font-weight: 650; }
+.user-list { display: grid; gap: 8px; }
+.user-row { display: grid; gap: 6px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; cursor: pointer; transition: background 180ms ease; }
+.user-row.is-done { background: var(--surface-raised); }
+.user-head { display: flex; align-items: baseline; gap: 8px; color: var(--text); font-size: 10px; font-weight: 650; }
+.user-meta { color: var(--subtle); font-weight: 450; }
+.user-state { margin-left: auto; color: var(--muted); font-family: "SFMono-Regular", Consolas, monospace; font-size: 9px; font-weight: 450; text-align: right; }
+.race-track { display: flex; height: 6px; overflow: hidden; border-radius: 999px; background: var(--surface-soft); }
+.race-track i { display: block; width: 0; height: 100%; }
+.seg-wait { background: var(--subtle); opacity: 0.55; }
+.naive-side .seg-run { background: var(--neutral); }
+.quanta-side .seg-run { background: var(--green); }
+.user-text { min-height: 4.35em; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; color: var(--text); font-size: 12px; line-height: 1.45; white-space: pre-wrap; }
+.user-row.is-open .user-text { display: block; -webkit-line-clamp: unset; }
+.user-row.is-writing .user-text::after { content: "▍"; color: var(--muted); animation: blink 1s steps(2, start) infinite; }
+@keyframes blink { to { visibility: hidden; } }
+
+.check-badge.is-bad { border-color: rgba(255, 114, 123, 0.4); background: var(--coral-soft); color: var(--coral); }
+.check-visual { margin-top: 18px; }
+.check-table { margin-bottom: 14px; }
+
+/* ---- engine ---- */
+.chapter-caption { max-width: 720px; margin: -4px 0 16px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.lane-list { gap: 12px; margin-top: 22px; }
+.kv-grid { grid-template-columns: repeat(16, 1fr); gap: 3px; margin-top: 22px; }
+.kv-block { border-radius: 2px; }
+.kv-block.private { background: var(--green); opacity: 0.55; }
+
+/* ---- proof ---- */
+.proof-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+.proof-lede { max-width: none; }
+.proof-group { margin: 22px 0 2px; color: var(--subtle); font-size: 10px; font-weight: 760; letter-spacing: 0.1em; text-transform: uppercase; }
+.proof-row h3 { font-size: 12px; }
+.proof-row p { font-size: 10px; }
+.presenter-note p { margin: 0; color: var(--text); font-size: 12px; line-height: 1.5; }
+#notes-body { margin-top: 24px; }
+
+@media (max-width: 1050px) {
+  .proof-layout { grid-template-columns: 1fr; }
+}
+@media (max-width: 800px) {
+  .race-sides { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  .race-controls .control-field { min-width: 100%; }
+  .stage-card strong { font-size: 9px; }
+}
