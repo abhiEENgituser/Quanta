@@ -1,186 +1,115 @@
 # Quanta
 
-**An operating system control plane for LLM inference.**
+Quanta is a scheduler and KV-cache memory manager for LLM inference. The control plane is Go, and it drives llama.cpp through a small C++ shim. I built it to see how much of what vLLM does can be rebuilt at small scale, and to measure what each piece buys.
 
-One model. One machine. More demand than capacity. Quanta is the scheduler and memory manager that decides which requests run, who gets KV cache, who gets preempted when memory runs out, and how to stop one heavy tenant from starving everyone else.
+llama.cpp can advance a batch of sequences by one token and that's it. It has no queue, no memory policy, and no idea anyone is waiting. Quanta adds those: batching, a block-based KV allocator, preemption when memory runs out, and a prefix cache. It runs on the real engine (Qwen2.5-0.5B-Instruct, Q4_K_M, on a 4-core laptop CPU) and on a simulator that runs the same scheduler code against a cost model fitted to that engine.
 
----
+## Why a scheduler matters
 
-## The Problem
+A decode step takes about 18 ms on this machine, so a 128-token answer takes about 2.3 s. Serve 20 simultaneous requests one at a time and the 10th person waits around 21 s for the first word, the 20th around 44 s. The model isn't slow. Nobody is deciding anything.
 
-`llama.cpp` gives you one primitive: *advance these sequences by one step*. It is an execution engine, not a server—no queues, no tenants, no concept that anyone is waiting.
+## What works
 
-On a local CPU (`Qwen2.5-0.5B-Q4_K_M`), a single decode step takes **~18 ms**. A typical 128-token answer takes **~2.3 seconds**. 
+- Static and continuous batching
+- A KV block manager with per-sequence block tables, reference counts and an invariant checker
+- On-demand memory growth, with preemption by recompute and an admission watermark
+- A prefix cache that shares blocks between requests with the same prompt start
+- Swap-out and swap-in in the shim, measured against recompute
+- A cost model fitted to the real engine and checked on prompt lengths it wasn't fitted on
+- A virtual-clock simulator (`quanta-sim`) that runs the real scheduler
+- An HTTP/SSE server (`quantad`) and a demo page that races Quanta against naive one-at-a-time serving
 
-Now let 20 clients send a request at the exact same second. Serve them the naive way—first-come, first-served, running each to completion before starting the next:
+## What doesn't exist yet
 
-| Client | Sees their first word (TTFT) at |
-|---|---|
-| 1st | 0.1 s |
-| 10th | ~21.0 s |
-| 20th | **~44.0 s** |
+Chunked prefill, multi-tenant fairness and admission control, a comparison against llama-server, and any GPU profile. The roadmap has them, the code doesn't.
 
-Nothing is broken and the model is not slow. **Nobody is deciding anything.** That is the gap Quanta fills.
+## Results
 
-Three physical realities make LLM scheduling genuinely hard rather than merely fiddly:
+"Measured" is the real engine. "Simulated" is `quanta-sim` on the fitted cost model.
 
-1. **Memory demand grows while a job runs:** Every active request’s KV cache expands by one token per decode step. Memory is a moving target, not a static reservation made at admission.
-2. **Output lengths are unknown a priori:** You cannot know if a request will generate 10 tokens or 2,000 until it emits an EOS token. Without known job durations, textbook shortest-job-first scheduling is impossible.
-3. **Prefill and decode interfere with each other:** Admitting a new request with a 1,000-token prompt requires a heavy, compute-bound prefill pass. If you run it unchunked, every active streaming user freezes until that prompt finishes processing.
+| | | | source |
+|---|---|---|---|
+| Prompt tokens served from the prefix cache | 90.5% | measured | `bench/results/prefix/cache_on.json` |
+| Median first-token time, cache off → on | 947 → 117 ms | measured | `bench/results/prefix/` |
+| Swap vs recompute of a sequence's KV | 433–1,753× cheaper | measured | `bench/results/swapbench.csv` |
+| Throughput at a 2,048-token pool, prefix cache on | +42% | simulated | `bench/results/sim/kv_sweep.csv` |
+| Bookkeeping drift over 45 preemptions | 0 | measured | `bench/results/preempt/` |
 
-You are allocating a dynamically growing resource to jobs of unknown duration, in real time, with strict latency targets.
+The surprise was that memory policy barely moved throughput once the pool held about 1,000 tokens. On this CPU the workload is dominated by prefill, so the only thing that helped was not doing the prefill at all, which is what the prefix cache does. A GPU would change that balance. The write-up is in [docs/phase4.md](docs/phase4.md).
 
----
+One more finding worth knowing: a request that gets preempted and recomputed is the same model but not always the same output. Recompute goes through a different kernel than one-token decoding, and greedy output flipped at a near-tie in 2 of 6 test cases. Prefix-cache hits and swaps copy saved values, and they were bit-exact.
 
-## What Quanta Decides
+## How it fits together
 
-| Subsystem | The question it answers every cycle |
-|---|---|
-| **Admission Control** | Can we meet this request's latency SLO? Start now, queue, or shed load (`HTTP 429`)? |
-| **Continuous Batching** | Which queued requests join the active set this step? How large is the prefill chunk budget? |
-| **KV Cache Tracking** | How much KV cell capacity is free, who holds what, and which prefixes can be shared? |
-| **Preemption & Eviction** | Memory is full mid-generation—whose sequence gets killed, and how do we recover it later? |
-| **Multi-Tenant Fairness** | Tenant A just dumped 500 batch jobs. How does Tenant B's interactive chat still get served in $<200\text{ ms}$? |
-
-Concretely, Quanta is a tight control loop. Every iteration:
-
-```text
-anybody hit EOS or max_tokens?  → retire sequence, free its KV cells
-KV capacity dangerously low?    → pick a victim (lowest priority / youngest), preempt & evict
-queued requests waiting?        → run Virtual Token Counter (VTC) fairness check
-                                → admit prefill chunks up to the step token budget
-                                → pack active decode sequences + prefill chunks into a single batch
-                                → dispatch binary step command to the C++ engine
+```
+client -> quantad -> sched.Scheduler <-> kv.Manager
+                          |
+                    engine.Backend
+                    /             \
+        shim client -> C++ shim    synthetic backend + cost model
+        -> llama.cpp               on a virtual clock (quanta-sim)
 ```
 
-Every one of those decisions trades one pain for another:
-* **Batch more sequences** → system throughput rises, but Inter-Token Latency (ITL) gets choppier for everyone currently streaming.
-* **Admit large prompts eagerly** → Time-To-First-Token (TTFT) improves for newcomers, but active streams suffer head-of-line blocking unless prefill is chunked.
-* **Preempt under memory pressure** → you prevent an Out-Of-Memory stall right now, but pay double compute to prefill that evicted sequence again later.
+The scheduler only talks to the `Backend` interface, so the same scheduler and KV manager run against the real engine and against the simulator. Every call that touches time goes through a `Clock`, and `make lint-clock` fails if code below `cmd/` calls `time.Now` directly, since one stray call would quietly break the simulator.
 
-**There is no configuration that eliminates these tensions.** The deliverable of this repository is not a single "optimized" number—it is the measured Pareto curves across these tradeoffs and a defensible argument for where to sit on them.
+The shim does no scheduling. A `step` call advances exactly one decode pass, so the Go side decides everything. They talk over a unix socket, with a 4-byte length prefix and a JSON body ([docs/protocol.md](docs/protocol.md)).
 
----
+The KV "blocks" are bookkeeping. llama.cpp puts tokens in any free cell, and with `-verify` Quanta checks its records against the positions the engine actually holds.
 
-## Why This Is a Systems Project, Not an AI Project
+## Running it
 
-The Go control plane never reads a string, never touches a logit, and never multiplies a weight matrix. The only facts it knows about a request are:
-* It belongs to `tenant_id` under `SLO_Class` (`Interactive` vs. `Batch`).
-* It holds $N$ tokens of KV cache.
-* It has waited $W$ milliseconds in the queue and consumed $C$ units of virtual service.
-
-Those are the exact facts an operating system kernel knows about a process:
-
-| Operating System | Quanta Control Plane |
-|---|---|
-| Process / Thread | Inference Request |
-| CPU Time Slice | Step Token Budget (Chunked Prefill + Decode) |
-| Physical RAM Pages | `llama_kv_cache` Cell Ranges |
-| Page Tables | Per-Sequence Logical-to-Physical Cell Map |
-| OOM Killer / Swap Out | Sequence Preemption & KV Eviction |
-| `EAGAIN` / Fork Refusal | Admission Load Shedding |
-| CFS (Completely Fair Scheduler) | Virtual Token Counter (VTC) across Tenants |
-
-### Dual-Backend Execution: Real Engine vs. Calibrated Cost Model
-
-Running a single parameter sweep across eviction and fairness policies takes ~40 hours of wall-clock inference on a 4-core laptop CPU. Furthermore, a laptop CPU is *compute-bound* at small batch sizes, whereas production GPUs are *memory-bandwidth-bound* (where decoding 16 tokens takes nearly the same wall time as decoding 1 token).
-
-To test scheduling policies under both regimes without waiting days, Quanta swaps out the C++ engine for a **calibrated piecewise cost model**:
-
-$$T_{\text{step}}(B_{\text{decode}}, N_{\text{prefill}}) = c_0 + c_1 \cdot B_{\text{decode}} + c_2 \cdot N_{\text{prefill}}$$
-
-The scheduler executes the exact same code path against two hardware profiles:
-1. **Profile A (Measured Local CPU):** Calibrated directly from `llama.cpp` benchmarks on `Qwen2.5-0.5B`.
-2. **Profile B (Simulated A100 GPU):** Parameterized from published vLLM latency curves, including simulated PCIe bandwidth penalties for KV swap-vs-recompute comparisons.
-
----
-
-## Borrowed vs. Built Here
-
-* **Borrowed (`llama.cpp`):** The C++ library executes the forward pass (`llama_decode`) and owns physical KV buffer storage (`llama_kv_self_*`). Rewriting SIMD/AVX matrix kernels in Go would be pointless.
-* **Built Here (`Quanta`):** Everything that decides *policy* over that mechanism. Dynamic batch formation, chunked prefill budgeting, logical KV cell allocation, victim selection, multi-tenant fair queuing, and SLO-aware load shedding.
-
-> **The boundary in one line:** `llama.cpp` is the MMU and ALU; Quanta is the kernel scheduler and memory allocator.
-
-*(Note: `llama-server` is deliberately excluded. It bundles its own internal continuous batching loop, which would mean benchmarking someone else's scheduling policy and calling it ours.)*
-
----
-
-## Architecture
-
-```text
-               HTTP / SSE Clients (Multi-Tenant Load Generator)
-                                     │
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│ Go Control Plane                                                        │
-│                                                                         │
-│  ┌─────────────────────┐      ┌──────────────────────────────────────┐  │
-│  │  Admission Control  │─────▶│         Multi-Tenant Queues          │  │
-│  │ (SLO & Quota Check) │      │ (Interactive Priority / Batch VTC)   │  │
-│  └─────────────────────┘      └──────────────────┬───────────────────┘  │
-│                                                  │                      │
-│                                                  ▼                      │
-│  ┌─────────────────────┐      ┌──────────────────────────────────────┐  │
-│  │  KV Cell Allocator  │◀────▶│      Step Scheduler & Preemptor      │  │
-│  │ (Logical Slot Map & │      │ (Iteration Batching, Chunked Prefill,│  │
-│  │  Watermarks)        │      │  Victim Selection: Drop & Recompute) │  │
-│  └─────────────────────┘      └──────────────────┬───────────────────┘  │
-└──────────────────────────────────────────────────┼──────────────────────┘
-                                                   │
-                         Unix Domain Socket        │ (Length-Prefixed Binary
-                         IPC Boundary              │  Protocol — Zero JSON GC)
-                                                   ▼
-┌─────────────────────────────────────────────────────────────────────────┐
-│ C++ Execution Shim (`quanta-worker`)                                    │
-│  • Stateless policy executor: translates step commands to `llama_batch` │
-│  • Executes `llama_kv_cache_seq_rm` on evicted sequence cell ranges     │
-│  • Calls `llama_decode()` and samples next token ID                     │
-├─────────────────────────────────────────────────────────────────────────┤
-│ `libllama.so` (llama.cpp core)                                          │
-└─────────────────────────────────────────────────────────────────────────┘
-```
-
-### Key Implementation Details
-
-* **Zero-Policy C++ Shim over Binary IPC:** The Go scheduler talks to a lightweight C++ wrapper around `libllama` over a Unix domain socket using a compact, fixed-layout binary wire protocol (`encoding/binary`). Avoiding CGo prevents Go runtime thread-pinning overhead, and avoiding JSON eliminates serialization jitter on the 18ms hot path.
-* **Explicit KV Cache Manipulation:** Go maintains the source-of-truth logical allocation table and watermarks. When preemption occurs, Go issues explicit `OP_KV_EVICT` opcodes instructing the C++ shim to invoke `llama_kv_cache_seq_rm(ctx, seq_id, p0, p1)` before constructing the next `llama_batch`.
-* **Asymmetric Cost Accounting (VTC):** Because prefill tokens and decode tokens have vastly different compute footprints, tenant fairness cannot simply count requests or raw tokens. Quanta tracks tenant usage via a **Virtual Token Counter**, weighting prefill tokens ($w_p$) against decode tokens ($w_d$) so prompt-heavy tenants and generation-heavy tenants share capacity fairly.
-
----
-
-## Honest Positioning
-
-Production engines like **vLLM** and **SGLang** already do all of this—and much more—across ~100,000+ lines of Python and custom CUDA kernels. 
-
-Quanta is **~5,000 lines of Go and C++** built for the exact same reason systems engineers write a toy OS kernel or a B-tree from scratch: to strip away framework sprawl and isolate the scheduling policy space. There is no claim of inventing PagedAttention or iteration-level batching. 
-
-Where this project goes deepest is **multi-tenant fairness across competing SLO classes under memory pressure**—a corner of the design space that remains surprisingly brittle even in mature open-source serving stacks.
-
----
-
-## Experiments & Tradeoff Curves
-
-All benchmarks are reproducible in under 3 minutes using the calibrated simulator (`make bench-sim`) or verifiable end-to-end against `Qwen2.5-0.5B` (`make bench-e2e`).
-
-1. **The Head-of-Line Blocking Cure (Chunked Prefill):** Measuring p99 Inter-Token Latency (ITL) for active streaming users when a 2,048-token prompt arrives mid-stream, sweeping chunk sizes from `64` to `2048` (unchunked).
-2. **Preemption Policy Under OOM Pressure:** Comparing **FCFS-Drop-Youngest** vs. **Longest-Prefix-Preservation** when active sequences exceed physical KV capacity by $1.5\times$.
-3. **Noisy Neighbor Isolation:** Tenant A floods the server with 100-request bursts of long-context batch jobs while Tenant B sends steady, 1 QPS interactive requests. Comparing **FIFO**, **Strict Priority**, and **Weighted Virtual Token Counter (VTC)** on Tenant B's p99 TTFT and Tenant A's starvation rate.
-
----
-
-## Quick Start
+You need Go 1.26+, CMake and a C++ compiler, Node 18+ for the demo page, and a Qwen2.5-0.5B-Instruct Q4_K_M GGUF at `models/qwen2.5-0.5b-q4km.gguf`.
 
 ```bash
-# 1. Build the C++ llama.cpp worker shim and the Go control plane
-make build MODEL=models/qwen2.5-0.5b-instruct-q4_k_m.gguf
-
-# 2. Run the real end-to-end inference server + C++ worker
-./bin/quanta-server --socket /tmp/quanta.sock --kv-cells 4096 --policy vtc
-
-# 3. Run the fast policy sweep using the calibrated hardware cost models
-./bin/quanta-sim --profile gpu-a100 --workload traces/multi_tenant_burst.json --out results/
+git clone --recurse-submodules https://github.com/abhiEENgituser/Quanta
+cd Quanta
+make shim
+make test
 ```
 
----
----
+The demo page:
+
+```bash
+make demo-build
+taskset -c 0-2 ./shim/build/quanta_shim -m models/qwen2.5-0.5b-q4km.gguf -s /tmp/quanta-demo.sock -t 3 -q 12 -c 2048 -U
+taskset -c 3 ./bench/bin/quanta-demo -socket /tmp/quanta-demo.sock
+```
+
+Then open http://127.0.0.1:8090.
+
+The server on its own:
+
+```bash
+go run ./cmd/quantad -socket /tmp/quanta.sock -slots 8 -policy continuous \
+  -memory on-demand -watermark 2 -prefix-cache -holders 4 -max-context 2048
+curl -N localhost:8080/v1/generate -d '{"prompt":"Why is the sky blue?","max_tokens":64}'
+```
+
+(start the shim first with the same flags as above, pointed at `/tmp/quanta.sock`.) `GET /v1/metrics` and `GET /v1/sched` show latency histograms and scheduler state.
+
+The simulator needs no model: `make sim-sweep` compares static and continuous batching across arrival rates in about 25 seconds.
+
+To reproduce the measurements:
+
+```bash
+make calibrate && make validate   # fit the cost model, then test it on held-out lengths
+make bench-preempt                # about 20 min
+make bench-prefix                 # about 20 min
+make bench-swap                   # a few minutes
+```
+
+The real-engine runs refuse to start unless the CPU governor is `performance` and the laptop is plugged in, because contention and throttling change the numbers. Simulator runs are deterministic, so the same params and seeds give identical CSVs. The rules I follow when measuring, and the mistakes that produced them, are in [docs/baseline.md](docs/baseline.md).
+
+## Limits
+
+- One machine, one small model, short prompts. The results describe a prefill-bound CPU workload, not GPUs.
+- The +42% figure is from the simulator. The real-engine runs were below saturation, so they check correctness, hit rate and latency but not capacity.
+- Real runs are a single seed of 100 requests, so the tail numbers are close to single worst cases.
+- The prefix-cache run is the best case: every request shares one prompt.
+- There is no paged-attention kernel. This is the policy layer on top of llama.cpp, not a replacement for vLLM.
+
+More detail in [docs/phase4.md](docs/phase4.md#where-these-claims-end).
+
+## Docs
+
+[baseline](docs/baseline.md) for reference measurements, [protocol](docs/protocol.md) for the shim wire format, [costmodel](docs/costmodel.md) for the fit and its validation, [memory](docs/memory.md) for preemption and the prefix cache, [phase4](docs/phase4.md) for the memory-management results, and [web/README.md](web/README.md) for the demo page.
