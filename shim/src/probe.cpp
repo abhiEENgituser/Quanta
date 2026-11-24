@@ -8,24 +8,26 @@
 using namespace std;
 
 int main(int argc, char** argv) {
-    const char* model_path = "/home/een/Abhishek/Learning/Projects/Quanta/models/qwen2.5-0.5b-q4km.gguf";
+    string model_path = "models/qwen2.5-0.5b-q4km.gguf";  // relative to the repo root; -m overrides
     const string prompt = "Tell me a joke about AI it must be funny and short. The joke is: ";
     const int n_ctx = 2048;
 
     int n_decode_steps = 100;
     int prompt_len = 0;
 
-    // 1. Simple argument parsing
     for (int i = 1; i < argc; ++i) {
         string arg = argv[i];
         if (arg == "-n" && i + 1 < argc) n_decode_steps = stoi(argv[++i]);
         if (arg == "-l" && i + 1 < argc) prompt_len     = stoi(argv[++i]);
+        if (arg == "-m" && i + 1 < argc) model_path     = argv[++i];
     }
 
-    // 2. Initialize model and context
     llama_backend_init();
-    llama_model* model = llama_model_load_from_file(model_path, llama_model_default_params());
-    if (!model) return 1;
+    llama_model* model = llama_model_load_from_file(model_path.c_str(), llama_model_default_params());
+    if (!model) {
+        fprintf(stderr, "cannot load model: %s\n", model_path.c_str());
+        return 1;
+    }
 
     llama_context_params ctx_params = llama_context_default_params();
     ctx_params.n_ctx = n_ctx;
@@ -34,7 +36,6 @@ int main(int argc, char** argv) {
 
     const llama_vocab* vocab = llama_model_get_vocab(model);
 
-    // 3. Tokenize prompt
     vector<llama_token> tokens(prompt.size() + 16);
     int n_tokens = llama_tokenize(vocab, prompt.c_str(), prompt.size(), tokens.data(), tokens.size(), true, true);
     tokens.resize(n_tokens);
@@ -47,12 +48,11 @@ int main(int argc, char** argv) {
         n_tokens = prompt_len;
     }
 
-    // 4. Greedy sampler
+    // Greedy, so output is deterministic and later runs can be compared exactly
     llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
 
     // ---------------- PREFILL ----------------
-    // Use llama_batch_init and set tokens cleanly
     llama_batch batch = llama_batch_init(n_ctx, 0, 1);
     for (int i = 0; i < n_tokens; ++i) {
         batch.token[i]     = tokens[i];
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
         batch.logits[i]    = false;
     }
     batch.n_tokens = n_tokens;
-    batch.logits[n_tokens - 1] = true; // calculate logits only for the last token
+    batch.logits[n_tokens - 1] = true; // calculate logits only for the last token because we need only what will be predicted ie first token after prefil is processed
 
     auto t0 = chrono::steady_clock::now();
     llama_decode(ctx, batch);
