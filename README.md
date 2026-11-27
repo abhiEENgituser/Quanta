@@ -41,13 +41,28 @@ One more finding worth knowing: a request that gets preempted and recomputed is 
 
 ## How it fits together
 
-```
-client -> quantad -> sched.Scheduler <-> kv.Manager
-                          |
-                    engine.Backend
-                    /             \
-        shim client -> C++ shim    synthetic backend + cost model
-        -> llama.cpp               on a virtual clock (quanta-sim)
+```mermaid
+flowchart TD
+    client(["HTTP client"]) -->|"POST /v1/generate (SSE)"| api["quantad: API handlers"]
+    api -->|"channel"| drv["Driver: one goroutine"]
+    drv --> sched["sched.Scheduler: Tick loop"]
+    sched <--> kv["kv.Manager: blocks, refcounts, prefix hashes"]
+    sched --> be{{"engine.Backend (the seam)"}}
+
+    subgraph real ["Real engine"]
+        shimc["shim client"] -->|"unix socket, JSON"| shim["C++ shim"]
+        shim --> llama["llama.cpp"]
+    end
+
+    subgraph simulated ["Simulated engine"]
+        syn["synthetic backend"]
+        cost["cost model (params.json)"] --> syn
+        clk["virtual clock"] --> syn
+    end
+
+    be --> shimc
+    be --> syn
+    sim["quanta-sim workload"] --> sched
 ```
 
 The scheduler only talks to the `Backend` interface, so the same scheduler and KV manager run against the real engine and against the simulator. Every call that touches time goes through a `Clock`, and `make lint-clock` fails if code below `cmd/` calls `time.Now` directly, since one stray call would quietly break the simulator.
