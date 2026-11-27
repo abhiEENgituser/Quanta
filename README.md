@@ -41,145 +41,28 @@ One more finding worth knowing: a request that gets preempted and recomputed is 
 
 ## How it fits together
 
-The whole system. Everything inside the Go box sees only `engine.Backend`, so the same scheduler runs against the real engine and the simulated one.
-
 ```mermaid
-flowchart TB
-    client(["Client<br/>HTTP + SSE"])
-
-    subgraph go ["Go control plane"]
-        direction TB
-        api["<b>API handlers</b><br/>validate · tokenize · check KV capacity<br/>stream tokens back as SSE"]
-        drv["<b>Driver</b><br/>one goroutine owns the scheduler"]
-        subgraph core ["Scheduling and memory"]
-            direction LR
-            sched["<b>sched.Scheduler</b><br/>Tick: reap · grow · admit · step · retire<br/>Static or Continuous<br/>Reserve or OnDemand memory"]
-            kv["<b>kv.Manager</b><br/>16-token blocks · block tables<br/>refcounts · prefix hashes<br/>holder sequences (LRU)"]
-        end
-        met["<b>metrics</b><br/>HDR histograms: ttft, queue wait,<br/>prefill, itl, e2e"]
-        seam{{"<b>engine.Backend</b>  (the seam)<br/>Tokenize · Prefill · Step · Evict · PosRange · Fork"}}
-    end
+flowchart TD
+    client(["HTTP client"]) -->|"POST /v1/generate (SSE)"| api["quantad: API handlers"]
+    api -->|"channel"| drv["Driver: one goroutine"]
+    drv --> sched["sched.Scheduler: Tick loop"]
+    sched <--> kv["kv.Manager: blocks, refcounts, prefix hashes"]
+    sched --> be{{"engine.Backend (the seam)"}}
 
     subgraph real ["Real engine"]
-        direction TB
-        shimc["<b>shim client</b><br/>one request, one reply"]
-        shim["<b>C++ shim</b><br/>per-sequence state · pending token<br/>rollback if a decode fails"]
-        llama["<b>llama.cpp</b><br/>unified KV cache<br/>Qwen2.5-0.5B Q4_K_M"]
-        shimc -->|"unix socket<br/>4-byte length + JSON"| shim --> llama
+        shimc["shim client"] -->|"unix socket, JSON"| shim["C++ shim"]
+        shim --> llama["llama.cpp"]
     end
 
     subgraph simulated ["Simulated engine"]
-        direction TB
-        syn["<b>synthetic backend</b><br/>same interface, sleeps<br/>instead of computing"]
-        cost["<b>cost model</b><br/>params.json"]
-        clk["<b>virtual clock</b><br/>Sleep jumps, never waits"]
-        cost --> syn
-        clk --> syn
+        syn["synthetic backend"]
+        cost["cost model (params.json)"] --> syn
+        clk["virtual clock"] --> syn
     end
 
-    subgraph tools ["Offline tools"]
-        direction TB
-        cal["<b>quanta-calibrate</b><br/>fit params.json on the real engine"]
-        val["<b>quanta-validate</b><br/>check the fit on held-out lengths"]
-        sim["<b>quanta-sim</b><br/>generated workload, virtual time"]
-    end
-
-    client -->|"POST /v1/generate"| api
-    client -.->|"GET /v1/metrics, /v1/sched"| api
-    api -->|"channel"| drv
-    drv -->|"Tick()"| sched
-    sched <--> kv
-    sched -.->|"timestamps"| met
-    sched --> seam
-    seam --> shimc
-    seam --> syn
-
-    cal -.->|"measures"| shimc
-    cal -.->|"writes"| cost
-    val -.->|"compares"| shimc
-    val -.->|"against"| syn
-    sim -->|"drives"| sched
-
-    classDef edge fill:#e0e7ff,stroke:#6366f1,color:#1e1b4b
-    classDef ctl fill:#dbeafe,stroke:#3b82f6,color:#172554
-    classDef seamc fill:#ede9fe,stroke:#8b5cf6,color:#2e1065
-    classDef realc fill:#fef3c7,stroke:#f59e0b,color:#451a03
-    classDef simc fill:#dcfce7,stroke:#22c55e,color:#052e16
-    classDef toolc fill:#f3f4f6,stroke:#9ca3af,color:#111827
-    class client edge
-    class api,drv,sched,kv,met ctl
-    class seam seamc
-    class shimc,shim,llama realc
-    class syn,cost,clk simc
-    class cal,val,sim toolc
-```
-
-What happens inside one scheduling cycle. The order matters: running requests get first claim on memory, and admission spends only what is left.
-
-```mermaid
-flowchart TD
-    start(["Tick()"]) --> reap["<b>1. Reap cancelled</b><br/>drop queued and running requests<br/>whose client has gone"]
-    reap --> mem{"OnDemand<br/>memory?"}
-    mem -->|"no (Reserve)"| admit
-    mem -->|"yes"| grow["<b>2. Grow</b><br/>each running request, oldest first,<br/>needs room for its next token"]
-    grow --> short{"pool short?"}
-    short -->|"no"| admit
-    short -->|"yes"| fix["free a block:<br/>drop an LRU prefix holder first,<br/>else <b>preempt the newest request</b><br/>(KV dropped, rejoins queue head)"]
-    fix --> admit
-
-    admit["<b>3. Admit</b><br/>Static: only when the engine is empty<br/>Continuous: fill every free slot, first come first served"] --> fit{"head of queue fits?<br/>blocks needed − shared prefix<br/>+ watermark ≤ free"}
-    fit -->|"yes"| place["fork the shared prefix from a holder (if any),<br/>prefill the rest"]
-    fit -->|"no, a holder can go"| evict["evict the LRU holder<br/>(never the one about to be forked)"] --> fit
-    fit -->|"no"| wait["wait: nothing behind the head is admitted"]
-    place --> step
-    wait --> step
-
-    step["<b>4. Step</b><br/>one decode call for all running sequences"] --> ok{"step failed?"}
-    ok -->|"yes"| fail["fail every active request<br/>(a bookkeeping bug, not memory pressure)"]
-    ok -->|"no"| retire["<b>5. Per token</b><br/>record metrics, stream to the client<br/>finish on end-of-text or max_tokens"]
-    retire --> verify["<b>6. Verify</b> (optional)<br/>compare bookkeeping with the engine's real positions"]
-    verify --> next(["next tick"])
-
-    classDef stage fill:#dbeafe,stroke:#3b82f6,color:#172554
-    classDef decide fill:#fef3c7,stroke:#f59e0b,color:#451a03
-    classDef bad fill:#fee2e2,stroke:#ef4444,color:#450a0a
-    class reap,grow,admit,step,retire,verify,place,fix,evict,wait stage
-    class mem,short,fit,ok decide
-    class fail bad
-```
-
-One request from arrival to the last token.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant C as Client
-    participant H as API handler
-    participant D as Driver
-    participant S as Scheduler
-    participant B as Backend
-    participant E as Engine
-
-    C->>H: POST /v1/generate
-    H->>B: Tokenize(prompt)
-    B->>E: tokenize
-    E-->>H: token ids
-    Note over H: check prompt + max_tokens fit the KV pool
-    H->>D: request (channel)
-    D->>S: Submit, then Tick
-    S->>B: Fork shared prefix (on a cache hit)
-    S->>B: Prefill the rest of the prompt
-    B->>E: prefill, sample the first token
-    loop every tick while running
-        S->>B: Step(all running sequences)
-        B->>E: one decode pass for the whole batch
-        E-->>S: one token per sequence
-        S-->>H: OnToken
-        H-->>C: SSE data: text
-    end
-    S->>B: Evict (prefix may stay cached as a holder)
-    S-->>H: OnDone
-    H-->>C: SSE done: tokens, finish_reason
+    be --> shimc
+    be --> syn
+    sim["quanta-sim workload"] --> sched
 ```
 
 The scheduler only talks to the `Backend` interface, so the same scheduler and KV manager run against the real engine and against the simulator. Every call that touches time goes through a `Clock`, and `make lint-clock` fails if code below `cmd/` calls `time.Now` directly, since one stray call would quietly break the simulator.
